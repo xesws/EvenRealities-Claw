@@ -23,7 +23,6 @@ UNIT_SRC="${ROOT}/deploy/lens-agent.service"
 UNIT_DIR="${HOME}/.config/systemd/user"
 STATE_DIR="${LENS_STATE_DIR:-${HOME}/.lens-gateway}"
 CONFIG_JSON="${STATE_DIR}/config.json"
-AGENT_DIR="${HOME}/.lens-agent"
 AGENT_PORT="${LENS_AGENT_PORT:-18790}"
 
 fail() { echo; echo "✗ $*" >&2; exit 1; }
@@ -33,7 +32,7 @@ fail() { echo; echo "✗ $*" >&2; exit 1; }
 echo "▸ preflight"
 
 [ -x "${PY}" ] || fail "网关 venv 里没有可执行的 python：${PY}
-  unit 的 ExecStart 直接指向它，缺了会得到 status=203/EXEC。先建好：
+  网关及此脚本的配置检查会用到它。先建好：
     python3 -m venv gateway/.venv
     gateway/.venv/bin/pip install -r gateway/requirements.txt"
 echo "  · venv       ${PY}"
@@ -94,15 +93,8 @@ case "${PERM}" in
   *) echo "  ⚠ ${ENV_FILE} 权限是 ${PERM}，里面是明文 key。建议 chmod 600 .env" ;;
 esac
 
-# unit 里写的每个 LENS_* 变量名都要在 agent 代码里真有读取点。
-# 写错一个字母不会有任何报错，只会让那个设置**看起来生效了**。
-MISSING_VARS=""
-for v in $(grep -oE 'LENS_[A-Z_]+' "${UNIT_SRC}" | sort -u); do
-  grep -rq "\"${v}\"" "${ROOT}/gateway/lens_agent/" || MISSING_VARS="${MISSING_VARS} ${v}"
-done
-[ -z "${MISSING_VARS}" ] || fail "unit 里这些变量在 gateway/lens_agent/ 里搜不到读取点：${MISSING_VARS}
-  多半是变量名写错了。"
-echo "  · unit 环境变量名 全部能在 lens_agent/ 里找到读取点"
+command -v docker >/dev/null || fail "安装 Docker Engine 和 Compose 插件后再试。"
+python3 "${ROOT}/scripts/lens-personal.py" check || fail "Docker 或 Compose 配置检查失败。"
 
 if [ "${CHECK_ONLY}" = 1 ]; then
   echo
@@ -115,16 +107,14 @@ command -v systemctl >/dev/null || fail "这台机器上没有 systemctl。
 
 # ---------------- 安装 ----------------
 
-# agent 的全部状态（audit.jsonl / reminders.json / lists.json）都落在这里。
-# 700 不是洁癖：审计日志里有用户说过的每一句话。
-mkdir -p "${AGENT_DIR}"
-chmod 700 "${AGENT_DIR}"
-
 mkdir -p "${UNIT_DIR}"
 # 记下装之前跑没跑，因为 `enable --now` 对**已经在跑**的服务什么都不做 ——
 # 改完 unit 重跑本脚本会得到「装好了」却仍在用旧配置的进程，这种无声的空操作
 # 最容易让人以为改动没生效而去乱改别的地方。
 WAS_ACTIVE="$(systemctl --user is-active lens-agent.service 2>/dev/null || true)"
+if [ "${WAS_ACTIVE}" = active ]; then
+  systemctl --user stop lens-agent.service
+fi
 cp "${UNIT_SRC}" "${UNIT_DIR}/"
 
 # 作答语言跟着网关的 asr.language 走。unit 模板里写死的是 zh（与代码默认值一致），
@@ -152,10 +142,6 @@ fi
 
 systemctl --user daemon-reload
 systemctl --user enable --now lens-agent.service
-if [ "${WAS_ACTIVE}" = "active" ]; then
-  echo "  · 之前就在跑，重启一次让新 unit 生效"
-  systemctl --user restart lens-agent.service
-fi
 
 # 用户服务默认**只在你登录期间活着**。没开 linger 的话，服务器重启后
 # 网关和 agent 都不会自己回来 —— 而这正是这套 unit 想解决的问题本身。
@@ -175,7 +161,7 @@ ACTIVE="$(systemctl --user is-active lens-agent.service || true)"
 echo "  · systemctl is-active → ${ACTIVE}"
 if [ "${ACTIVE}" != "active" ]; then
   systemctl --user status lens-agent.service --no-pager -l | head -20
-  fail "服务没起来。上面是 status；完整日志：journalctl --user -u lens-agent -n 50"
+  fail "服务没起来。启动日志见 journalctl --user -u lens-agent -n 50，应用日志见 ~/dev/.lens-personal/logs。"
 fi
 
 # agent 自己的 /healthz 会报出**实际生效的模型**，这是上面那条 LENS_LLM_MODEL
@@ -232,6 +218,7 @@ else
   echo "✓ 装好了，但网关的 agent.provider 现在是 \"${PROVIDER}\"，**不会用到这个 agent**。"
   echo "  要用它，在 ${CONFIG_JSON} 里写："
   echo '    "agent": { "provider": "lens", "url": "ws://127.0.0.1:18790" }'
-  echo "  然后 systemctl --user restart lens-gateway.service"
+  echo "  让 Gateway 采用相同的常驻状态目录或配置 agent.token_file，再重启网关。"
+  echo "  见 deploy/README.md 的 Personal Agent 配置。"
 fi
 echo "日志：journalctl --user -u lens-agent -f"

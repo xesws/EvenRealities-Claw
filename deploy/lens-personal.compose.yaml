@@ -1,0 +1,92 @@
+x-runtime: &runtime
+  image: lens-personal:local
+  pull_policy: never
+  user: "${LENS_UID}:${LENS_GID}"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  tmpfs: ["/tmp:uid=${LENS_UID},gid=${LENS_GID},mode=0700"]
+  init: true
+  restart: unless-stopped
+  pids_limit: 128
+  mem_limit: 384m
+  logging:
+    driver: none
+
+x-model: &model
+  LENS_LLM_API_KEY_FILE: /run/secrets/llm_api_key
+  LENS_LLM_MODEL: "${LENS_LLM_MODEL:-}"
+  LENS_LLM_BASE_URL: "${LENS_LLM_BASE_URL:-}"
+  TZ: "${TZ:-UTC}"
+
+services:
+  agent:
+    <<: *runtime
+    build:
+      context: ../gateway
+      dockerfile: ../deploy/lens-personal.Dockerfile
+    command: [python, -m, lens_agent.server]
+    ports:
+      - "127.0.0.1:${LENS_AGENT_PORT:-18790}:18790"
+    environment:
+      <<: *model
+      LENS_SANDBOX: docker
+      LENS_AGENT_MODE: personal
+      LENS_AGENT_LOCALE: "${LENS_AGENT_LOCALE:-zh}"
+      LENS_AGENT_HOST: 0.0.0.0
+      LENS_AGENT_TOKEN_FILE: /run/secrets/agent_token
+      LENS_MEMORY_URL: http://memory:18791
+      LENS_MEMORY_TOKEN_FILE: /run/secrets/memory_token
+      LENS_SESSIONS_DB_KEY_FILE: /run/secrets/sessions_db_key
+      LENS_SESSIONS_DB: /state/sessions.db
+      LENS_AGENT_LISTS: /state/lists.json
+      LENS_AGENT_REMINDERS: /state/reminders.json
+      LENS_AGENT_AUDIT: /logs/audit.jsonl
+      LENS_LOG_DIR: /logs
+      LENS_WORKSPACE_ROOTS: /workspace
+      LENS_WORKSPACE_DEV_MOUNT: /workspace
+      LENS_WORKSPACE_CWD: "${LENS_CONTAINER_CWD:-/workspace}"
+      LENS_WORKSPACE_WRITE_ROOTS: "${LENS_CONTAINER_WRITE_ROOTS:-}"
+      BRAVE_API_KEY: "${BRAVE_API_KEY:-}"
+      TAVILY_API_KEY: "${TAVILY_API_KEY:-}"
+    secrets: [llm_api_key, agent_token, memory_token, sessions_db_key]
+    volumes:
+      - "${LENS_DEV_DIR}:/workspace:ro"
+      - "${LENS_PERSONAL_ROOT}/agent:/state"
+      - "${LENS_PERSONAL_ROOT}/logs/agent:/logs"
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:18790/healthz', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  memory:
+    <<: *runtime
+    command: [python, -m, lens_memory]
+    environment:
+      <<: *model
+      LENS_MEMORY_DB: /state/memory.db
+      LENS_MEMORY_DB_KEY_FILE: /run/secrets/memory_db_key
+      LENS_MEMORY_TOKEN_FILE: /run/secrets/memory_token
+      LENS_LOG_DIR: /logs
+      LENS_EXTRACT_INTERVAL: "${LENS_EXTRACT_INTERVAL:-300}"
+    secrets: [llm_api_key, memory_token, memory_db_key]
+    volumes:
+      - "${LENS_PERSONAL_ROOT}/memory:/state"
+      - "${LENS_PERSONAL_ROOT}/logs/memory:/logs"
+    healthcheck:
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:18791/healthz', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+secrets:
+  llm_api_key:
+    file: "${LENS_SECRET_DIR}/llm_api_key"
+  agent_token:
+    file: "${LENS_SECRET_DIR}/agent_token"
+  memory_token:
+    file: "${LENS_SECRET_DIR}/memory_token"
+  sessions_db_key:
+    file: "${LENS_SECRET_DIR}/sessions_db_key"
+  memory_db_key:
+    file: "${LENS_SECRET_DIR}/memory_db_key"

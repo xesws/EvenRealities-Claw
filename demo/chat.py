@@ -19,7 +19,8 @@
     .venv/bin/python ../demo/chat.py -f cases.txt    # 一行一题，批量跑
 
 交互里的命令：
-    /new     开一个新会话（清空 agent 的对话记忆）
+    /new     开一个新会话
+    /list /show /resume /rename /archive /delete /search   管理持久会话
     /raw     切换：是否显示未经排版的原始答案
     /quit    退出
 
@@ -111,11 +112,31 @@ class Agent:
 
     @classmethod
     async def connect(cls, session: aiohttp.ClientSession):
-        ws = await session.ws_connect(URL)
+        default = pathlib.Path(os.environ.get("LENS_PERSONAL_ROOT", "~/dev/.lens-personal")).expanduser()
+        token_file = pathlib.Path(os.environ.get("LENS_AGENT_TOKEN_FILE", str(default / "gateway/agent-auth.secret")))
+        token = token_file.read_text().strip() if token_file.is_file() else ""
+        ws = await session.ws_connect(URL, headers={"Authorization": f"Bearer {token}"} if token else None)
         await ws.send_json({"type": "req", "id": "c", "method": "connect", "params": {}})
         msg = await ws.receive()
         hello = json.loads(msg.data).get("payload", {})
         return cls(ws), hello
+
+    async def manage(self, action: str, device: str, cid: str = "", value: str = "", offset: int = 0) -> dict:
+        rid = f"s{time.time_ns()}"
+        await self.ws.send_json({
+            "type": "req", "id": rid, "method": f"session.{action}",
+            "params": {"sessionKey": device, "id": cid, "text": value, "offset": offset},
+        })
+        async with asyncio.timeout(10):
+            while True:
+                msg = await self.ws.receive()
+                if msg.type is not aiohttp.WSMsgType.TEXT:
+                    raise ConnectionError("Agent disconnected")
+                frame = msg.json()
+                if frame.get("type") == "res" and frame.get("id") == rid:
+                    if not frame.get("ok"):
+                        raise ValueError(frame["error"]["message"])
+                    return frame["payload"]
 
     async def ask(self, session_key: str, question: str) -> dict:
         rid = f"r{time.time_ns()}"
@@ -132,6 +153,9 @@ class Agent:
                 break
             frame = json.loads(msg.data)
             if frame.get("type") == "res":
+                if frame.get("id") == rid and not frame.get("ok"):
+                    out["error"] = frame["error"]["message"]
+                    break
                 continue
             ev = frame.get("payload") or {}
             state = ev.get("state")
@@ -192,44 +216,45 @@ async def main() -> None:
     ap.add_argument("-q", "--question", help="问一句就退")
     ap.add_argument("-f", "--file", help="一行一题，批量跑")
     ap.add_argument("--raw", action="store_true", help="同时显示未排版的原始答案")
-    ap.add_argument("--session", default="",
-                    help="会话 key（决定对话记忆）。默认每次启动都是新的；"
-                         "显式给一个值才能接着上次的对话往下问")
+    ap.add_argument("--session", default="cli",
+                    help="设备会话 key。用 lens:<device_id> 管理指定眼镜的会话")
+    ap.add_argument("--manage", choices=("new", "list", "show", "resume", "rename", "archive", "delete", "search"))
+    ap.add_argument("--offset", type=int, default=0, help="会话列表或历史分页偏移")
+    ap.add_argument("--id", default="", help="持久会话 ID")
+    ap.add_argument("--text", default="", help="会话标题或搜索词")
     args = ap.parse_args()
-    # 默认每次启动换一个 key。agent 的对话记忆是**按 key 存在它进程里**的，
-    # 固定成 "cli" 的话，这一次的第一题会接着上一次第一题的历史往下答 ——
-    # 实测撞见过：上一轮问的是中文，这一轮的英文问题被用中文回答了。
-    args.session = args.session or "cli-" + secrets.token_hex(3)
 
     async with aiohttp.ClientSession() as http:
         try:
             agent, hello = await Agent.connect(http)
         except Exception as exc:
             print(f"连不上 agent（{URL}）：{type(exc).__name__}: {exc}")
-            print("先起 agent：cd gateway && .venv/bin/python -m lens_agent.server")
+            print("先起 agent：python3 scripts/lens-personal.py up")
             raise SystemExit(1)
 
         print(_c(f"{hello.get('agent')} v{hello.get('version')}  "
                  f"model={hello.get('model')}  production={hello.get('production')}", BOLD))
-        try:
-            from lens_agent import tools as _tools
-            print(_c("tools: " + ", ".join(
-                f"{t['name']}({t['capability']},{t['budget_ms']}ms)"
-                for t in _tools.describe()), DIM))
-        except Exception:
-            pass
+        if args.manage:
+            try:
+                result = await agent.manage(args.manage, args.session, args.id, args.text, args.offset)
+            except (ValueError, TimeoutError, ConnectionError) as exc:
+                print(str(exc), file=sys.stderr)
+                raise SystemExit(1) from None
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return
 
         if args.question or args.file:
             questions = ([args.question] if args.question
                          else [l.strip() for l in pathlib.Path(args.file).read_text().splitlines()
                                if l.strip() and not l.startswith("#")])
-            for i, q in enumerate(questions):
+            for q in questions:
                 print(f"\n{_c('›', GREEN)} {BOLD}{q}{RESET}")
                 # 批量时每题独立会话：一题的答案不该污染下一题的路由与记忆
-                await turn(agent, f"{args.session}{i}", q, raw=args.raw)
+                session_key = args.session if args.question else f"batch-{secrets.token_hex(5)}"
+                await turn(agent, session_key, q, raw=args.raw)
             return
 
-        print(_c("随便问。/new 换会话，/raw 切原文，/quit 退出。", DIM))
+        print(_c("/new /list /show ID /resume ID /rename ID 标题 /archive ID /delete ID /search 关键词 /raw /quit", DIM))
         session_key, n = args.session, 0
         loop = asyncio.get_running_loop()
         raw = args.raw
@@ -244,10 +269,22 @@ async def main() -> None:
                 continue
             if q in ("/quit", "/exit"):
                 break
-            if q == "/new":
+            command, _, argument = q.partition(" ")
+            action = command.removeprefix("/")
+            if command == "/new" and not hello.get("sessions"):
                 n += 1
                 session_key = f"{args.session}-{n}"
-                print(_c(f"  新会话 {session_key}（记忆已清空）", DIM))
+                print(_c(f"  新会话 {session_key}", DIM))
+                continue
+            if command.startswith("/") and action in ("new", "list", "show", "resume", "rename", "archive", "delete", "search"):
+                cid, value = "", argument
+                if action in ("show", "resume", "rename", "archive", "delete"):
+                    cid, _, value = argument.partition(" ")
+                try:
+                    result = await agent.manage(action, session_key, cid, value)
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                except (ValueError, TimeoutError, ConnectionError) as exc:
+                    print(str(exc))
                 continue
             if q == "/raw":
                 raw = not raw

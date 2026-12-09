@@ -356,11 +356,13 @@ class LensServer:
 
 
 def run(cfg: Config) -> None:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    from lens_agent.service_logging import configure_logging
+
+    configure_logging("gateway")
 
     async def _make_app() -> web.Application:
         # 必须在 run_app 自己的事件循环内构造：asyncio.Lock/Event 在 py3.9
         # 绑定创建时的循环，提前构造会导致 "attached to a different loop"。
         return LensServer(cfg).build_app()
 
-    web.run_app(_make_app(), host=cfg.host, port=cfg.port)
+    web.run_app(_make_app(), host=cfg.host, port=cfg.port, access_log=None, print=None)

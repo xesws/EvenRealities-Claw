@@ -40,21 +40,20 @@ PYTHONPATH=. .venv/bin/python -m lens_mcp                     # 默认 streamabl
 claude mcp add --transport http even-glasses http://127.0.0.1:8765/mcp
 ```
 
-自研 agent（独立进程，回答问题的那一层）：
+自研 Personal Agent 和记忆服务使用 Docker。切到仓库根目录后运行：
 
 ```bash
-export LENS_LLM_API_KEY=sk-...                                # key 只从环境读，绝不落盘
-PYTHONPATH=. .venv/bin/python -m lens_agent.server            # 默认 ws://127.0.0.1:18790
-curl -s http://127.0.0.1:18790/healthz                        # 自报模型与工具清单
+export LENS_LLM_API_KEY=sk-...
+python3 scripts/lens-personal.py up
+curl -s http://127.0.0.1:18790/healthz
+gateway/.venv/bin/python demo/chat.py --manage list
 ```
 
-网关侧在 `~/.lens-gateway/config.json` 里切过去：
+宿主机 Gateway 使用 `LENS_STATE_DIR=~/dev/.lens-personal/gateway`，
+在该目录的 `config.json` 中设置 `agent.provider` 为 `lens`。部署配置见
+[Personal Agent 部署指南](../deploy/README.md#personal-agent)。
 
-```json
-{ "agent": { "provider": "lens", "url": "ws://127.0.0.1:18790" } }
-```
-
-或者一条命令拉起全链路：`../demo/start.sh --lens`。
+或者运行 `./demo/start.sh --lens` 拉起全链路。
 
 ## 测试
 

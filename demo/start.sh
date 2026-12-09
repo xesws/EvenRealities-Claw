@@ -74,16 +74,16 @@ except Exception as e:
   [ -f "${LENS_STATE_DIR}/config.json" ] || printf '{\n  "host": "127.0.0.1",\n  "port": %s\n}\n' "${PORT}" > "${LENS_STATE_DIR}/config.json"
   echo "▸ 真实模式：连 127.0.0.1:${AGENT_PORT} 的 OpenClaw，状态目录 ${LENS_STATE_DIR}"
 elif [ "${MODE}" = lens ]; then
-  # 中英各用一个状态目录：配对记录和 config 都不该互相污染。
-  # 中文仍走原来的 ~/.lens-gateway-lens —— 不能因为加了英文模式就把已有配对搬家。
-  if [ "${LOCALE}" = en ]; then
-    export LENS_STATE_DIR="${HOME}/.lens-gateway-lens-en"
-  else
-    export LENS_STATE_DIR="${HOME}/.lens-gateway-lens"
-  fi
-  mkdir -p "${LENS_STATE_DIR}"; chmod 700 "${LENS_STATE_DIR}"
+  LEGACY_LENS_STATE="${HOME}/.lens-gateway-lens"
+  [ "${LOCALE}" != en ] || LEGACY_LENS_STATE="${LEGACY_LENS_STATE}-en"
+  export LENS_PERSONAL_ROOT="${LENS_PERSONAL_ROOT:-${HOME}/dev/.lens-personal}"
+  export LENS_STATE_DIR="${LENS_PERSONAL_ROOT}/gateway"
+  export LENS_LOG_DIR="${LENS_PERSONAL_ROOT}/logs/gateway"
 
   # key 只从环境读，绝不落盘、绝不进仓库
+  if [ -z "${LENS_LLM_API_KEY:-}" ] && [ -z "${OPENAI_API_KEY:-}" ] && [ -n "${DEEPSEEK_API_KEY:-}" ]; then
+    export LENS_LLM_API_KEY="${DEEPSEEK_API_KEY}"
+  fi
   if [ -z "${LENS_LLM_API_KEY:-}" ] && [ -z "${OPENAI_API_KEY:-}" ]; then
     echo "✗ 需要 LENS_LLM_API_KEY（或 OPENAI_API_KEY）才能连 DeepSeek。"
     echo "  export LENS_LLM_API_KEY=sk-...   然后重跑本命令。"
@@ -93,22 +93,17 @@ elif [ "${MODE}" = lens ]; then
     echo "✗ 端口 ${AGENT_PORT_LENS} 已被占用，先停掉旧的 lens agent。"; exit 1
   }
   if [ "${LOCALE}" = en ]; then
-    AGENT_JSON='"provider": "lens", "url": "ws://127.0.0.1:'"${AGENT_PORT_LENS}"'", "agent_label": "Lens", "agent_name": "Lens"'
-    L10N_JSON='"asr": { "language": "en", "hotwords": "Even Realities, G2, Lens, gateway, glasses, agent." },
-  "composer": { "locale": "en" },'
+    ASR_JSON='"asr": { "language": "en", "hotwords": "Even Realities, G2, Lens, gateway, glasses, agent." },'
   else
-    AGENT_JSON='"provider": "lens", "url": "ws://127.0.0.1:'"${AGENT_PORT_LENS}"'"'
-    L10N_JSON=''
+    ASR_JSON=''
   fi
-  cat > "${LENS_STATE_DIR}/config.json" <<JSON
-{
-  "host": "127.0.0.1",
-  "port": ${PORT},
-  ${L10N_JSON}
-  "agent": { ${AGENT_JSON} }
-}
-JSON
-  echo "▸ 自研 agent 模式（${LOCALE}）：lens_agent → DeepSeek，状态目录 ${LENS_STATE_DIR}"
+  if [ "${LOCALE}" = en ]; then
+    AGENT_JSON='"provider": "lens", "url": "ws://127.0.0.1:'"${AGENT_PORT_LENS}"'", "agent_label": "Lens", "agent_name": "Lens"'
+    COMPOSER_JSON='"composer": { "locale": "en" },'
+  else
+    AGENT_JSON='"provider": "lens", "url": "ws://127.0.0.1:'"${AGENT_PORT_LENS}"'", "agent_label": "答", "agent_name": "小龙虾"'
+    COMPOSER_JSON=''
+  fi
 else
   # 演示状态目录独立于生产的 ~/.lens-gateway/，互不干扰
   export LENS_STATE_DIR="${HOME}/.lens-gateway-demo"
@@ -140,7 +135,15 @@ if [ ! -f "${ROOT}/plugin/dist/harness/harness.html" ]; then
 fi
 
 PIDS=()
-cleanup() { echo; echo "▸ 停止…"; for p in "${PIDS[@]:-}"; do kill "${p}" 2>/dev/null || true; done; wait 2>/dev/null || true; }
+LENS_STACK_STARTED=0
+cleanup() {
+  echo; echo "▸ 停止…"
+  for p in "${PIDS[@]:-}"; do kill "${p}" 2>/dev/null || true; done
+  if [ "${LENS_STACK_STARTED}" = 1 ]; then
+    "${PY}" "${ROOT}/scripts/lens-personal.py" down || true
+  fi
+  wait 2>/dev/null || true
+}
 trap cleanup EXIT INT TERM
 
 lsof -nP -iTCP:${PORT} -sTCP:LISTEN >/dev/null 2>&1 && { echo "✗ 端口 ${PORT} 已被占用，先停掉旧的网关。"; exit 1; }
@@ -149,15 +152,38 @@ if [ "${MODE}" = demo ]; then
   echo "▸ 启动 agent 替身 ws://127.0.0.1:${AGENT_PORT} …"
   "${PY}" "${ROOT}/demo/fake_openclaw.py" --port "${AGENT_PORT}" & PIDS+=($!)
 elif [ "${MODE}" = lens ]; then
-  echo "▸ 启动自研 agent ws://127.0.0.1:${AGENT_PORT_LENS} …"
-  (cd "${ROOT}/gateway" && PYTHONPATH=. LENS_AGENT_PORT="${AGENT_PORT_LENS}" \
-     LENS_AGENT_LOCALE="${LOCALE}" "${PY}" -m lens_agent.server) & PIDS+=($!)
-  for _ in $(seq 1 20); do
-    curl -s -m 1 "http://127.0.0.1:${AGENT_PORT_LENS}/healthz" >/dev/null 2>&1 && break
-    sleep 0.5
-  done
-  AGENT_HEALTH=$(curl -s -m 2 "http://127.0.0.1:${AGENT_PORT_LENS}/healthz" 2>/dev/null || echo '{}')
-  echo "  agent 自报：${AGENT_HEALTH}"
+  echo "▸ 启动 Docker Personal Agent 和记忆服务…"
+  LENS_STACK_STARTED=1
+  LENS_AGENT_PORT="${AGENT_PORT_LENS}" LENS_AGENT_LOCALE="${LOCALE}" \
+    "${PY}" "${ROOT}/scripts/lens-personal.py" up --migrate-gateway "${LEGACY_LENS_STATE}"
+  "${PY}" - "${LENS_STATE_DIR}/config.json" <<JSON
+import json
+import pathlib
+import sys
+
+path = pathlib.Path(sys.argv[1])
+config = json.loads(path.read_text()) if path.exists() else {}
+overrides = json.loads(r'''{
+  "host": "127.0.0.1",
+  "port": ${PORT},
+  ${ASR_JSON}
+  ${COMPOSER_JSON}
+  "agent": { ${AGENT_JSON} }
+}''')
+for key, value in overrides.items():
+    if isinstance(value, dict):
+        config.setdefault(key, {}).update(value)
+    else:
+        config[key] = value
+config.setdefault("composer", {})["locale"] = "${LOCALE}"
+asr = config.setdefault("asr", {})
+asr["language"] = "${LOCALE}"
+english_hotwords = "Even Realities, G2, Lens, gateway, glasses, agent."
+if "${LOCALE}" == "zh" and asr.get("hotwords") == english_hotwords:
+    asr.pop("hotwords")
+path.write_text(json.dumps(config, ensure_ascii=False, indent=2) + "\n")
+JSON
+  echo "  agent health: $(curl -fsS -m 2 "http://127.0.0.1:${AGENT_PORT_LENS}/healthz")"
 fi
 
 echo "▸ 启动 Lens Gateway（首次会加载 whisper 模型，约 1 分钟）…"

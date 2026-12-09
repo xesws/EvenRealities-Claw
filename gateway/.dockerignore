@@ -1,0 +1,8 @@
+*
+!requirements-agent.txt
+!lens_agent/
+!lens_agent/**
+!lens_memory/
+!lens_memory/**
+**/__pycache__
+**/*.pyc

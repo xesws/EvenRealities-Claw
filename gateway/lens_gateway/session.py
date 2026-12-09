@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import inspect
 import logging
 from typing import Awaitable, Callable
 
@@ -129,6 +130,13 @@ class DeviceSession:
         elif mtype == "reset":
             await self.voice.abort(silent=True)
             self.voice.reset()
+            if hasattr(self.claw, "reset_session"):
+                try:
+                    result = self.claw.reset_session(self.session_key)
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception as exc:
+                    log.warning("Session reset failed: %s", type(exc).__name__)
             self.hud.emit_idle(urgent=True)
         elif mtype == "telemetry":
             # 插件在 onDeviceStatusChanged 时主动上报 —— 这是唯一"新鲜"的来源

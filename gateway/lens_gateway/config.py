@@ -48,11 +48,20 @@ class AgentConfig:
     #: 屏幕上出现「这个问题一时答不上来（预算耗尽）」。
     #:
     #: 所以它要留在**所有 skill 预算之上**；真正决定用户等多久的是 skill 自己的预算
-    #: （ask 4s / daily 6s / weather 9s），不是这个数。
+    #: （ask 4s / daily 8s / weather 9s / swe 25s），不是这个数。
     #: 有回归测试盯着这个不变量：`tests/test_agent.py`。
-    budget_ms: int = 12000
+    budget_ms: int = 25000
     agent_label: str = "答"                    # 状态条徽记（自研 agent）
     agent_name: str = "小龙虾"
+
+    token_file: str = ""
+
+    def read_token(self) -> str:
+        path = self.token_file or os.environ.get("LENS_AGENT_TOKEN_FILE")
+        if path:
+            return Path(path).expanduser().read_text().strip()
+        default = STATE_DIR / "agent-auth.secret"
+        return default.read_text().strip() if default.is_file() else ""
 
     def __post_init__(self) -> None:
         if self.provider not in ("openclaw", "lens"):

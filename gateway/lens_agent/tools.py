@@ -326,6 +326,7 @@ async def close_http() -> None:
     if _HTTP is not None and not _HTTP.closed:
         await _HTTP.close()
     _HTTP = None
+    await _close_web_http()
 
 
 async def _weather(args: dict) -> str:
@@ -966,10 +967,16 @@ LIST_REMOVE = Tool(
     resources=(str(LISTS_PATH),),
 )
 
+from .mac_tools import MAC_TOOLS
+from .memory_tools import MEMORY_TOOLS
+from .swe_tools import SWE_TOOLS
+from .web_tools import WEB_TOOLS, close_http as _close_web_http
+
 REGISTRY: dict[str, Tool] = {t.name: t for t in (
     NOW, DAYS_UNTIL, DEVICE, WEATHER, CALC, CURRENCY,
     LIST_SHOW, LIST_ADD, LIST_REMOVE,
-    REMIND_SET, REMIND_LIST, REMIND_CANCEL)}
+    REMIND_SET, REMIND_LIST, REMIND_CANCEL,
+    *SWE_TOOLS, *MAC_TOOLS, *WEB_TOOLS, *MEMORY_TOOLS)}
 
 
 class ToolError(RuntimeError):

@@ -1,13 +1,13 @@
 # deploy/ — 生产部署面
 
-装到一台 Linux + systemd 的服务器上。开发机上跑的是 `./demo/start.sh`，跟这里无关。
+Linux 可用 systemd 管理 Gateway 和 Docker Agent。macOS 开发机可用 `./demo/start.sh --lens`。
 
 ## 里面有什么
 
 | 文件 | 干什么 |
 |---|---|
 | `lens-gateway.service` | 网关（HTTP + WebSocket + ASR + 排版）的 systemd **用户** unit |
-| `lens-agent.service` | 自研 agent 的 systemd 用户 unit。**只有 `agent.provider = "lens"` 时才需要** |
+| `lens-agent.service` | 管理 Lens Agent 与 Memory Service 的 Docker Compose 栈，供 Lens provider 使用 |
 | `Caddyfile.example` | TLS 前端模板（`{$LENS_DOMAIN}` 占位）。不是能直接用的配置 |
 
 配套的三个脚本在 `../scripts/`：
@@ -15,7 +15,7 @@
 | 脚本 | 干什么 |
 |---|---|
 | `install-service.sh` | 装网关 unit 并起来 |
-| `install-agent-service.sh` | 装 agent unit。preflight 会验 venv、`.env` 里的 LLM key、以及 unit 里的变量名 |
+| `install-agent-service.sh` | 装 agent unit。preflight 验证 venv、Docker Compose 和 `.env` 中的 LLM key |
 | `install-tls.sh` | 装 Caddy、写 Caddyfile、把网关收回 `127.0.0.1`、打开 `trust_forwarded_for` |
 
 后两个脚本支持 `--check`：只跑 preflight，不碰 systemd，也不改任何文件。
@@ -23,7 +23,7 @@
 ## 装机顺序
 
 ```bash
-# 0. venv（两个服务共用同一个）
+# 0. 宿主机 Gateway 的 venv
 python3 -m venv gateway/.venv
 gateway/.venv/bin/pip install -r gateway/requirements.txt
 
@@ -37,7 +37,28 @@ bash scripts/install-agent-service.sh
 LENS_DOMAIN=lens.example.com bash scripts/install-tls.sh
 ```
 
-## 三件容易被漏掉的事
+## Personal Agent
+
+在仓库根目录运行 `python3 scripts/lens-personal.py up` 可单独启动 Agent 和 Memory Service。
+两者各有一个 Docker 容器，Agent 端口默认只发布在 `127.0.0.1:18790`。需要设置
+`LENS_LLM_API_KEY` 或 `OPENAI_API_KEY`。独立启动时可通过 `--migrate-gateway ~/.lens-gateway`
+把现有 Gateway 配置和设备配对复制到新目录，再用 `LENS_STATE_DIR=~/dev/.lens-personal/gateway`
+启动 Gateway。systemd 部署可把该状态路径及 `LENS_LOG_DIR=~/dev/.lens-personal/logs/gateway`
+的绝对路径写进 Gateway unit 的 drop-in。Gateway 配置中的 `agent.provider` 设为 `lens`。
+
+- `~/dev/.lens-personal/` 保存会话、索引、记忆、清单、提醒、设备配对和轮转日志。
+- Agent 只读挂载 `~/dev`。在该目录的 `.lens-personal/workspace.json` 中填入
+  `{"write": ["项目目录名"]}` 并重启栈，即可开放该项目写入。该目录和已知项目凭据文件
+  会被遮蔽。Docker 内的 Mac 剪贴板已停用。
+- 会话与记忆数据库使用各自的密钥。macOS 密钥保存在 Keychain，Linux 密钥保存在
+  `~/.config/lens-personal/`。启动时只给相应容器挂载运行期凭据文件，`down` 清理这些文件。
+  记忆服务每五分钟向已配置的模型端点发送筛选后的会话文本，抽取结果保存在本地加密数据库。
+- 在仓库根目录运行 `gateway/.venv/bin/python demo/chat.py --manage list` 查看会话，
+  或进入交互模式使用 `/new`、`/show ID`、`/resume ID`、`/search 关键词`。
+  要切换指定眼镜的当前会话，附加 `--session lens:<device_id>`。
+- `python3 scripts/lens-personal.py down` 停止容器。会话和日志继续保存在常驻目录。
+
+## 服务运行
 
 **用户服务默认只在你登录期间活着。** 没有 `sudo loginctl enable-linger <你的用户名>`，
 服务器重启后两个服务都不会自己回来 —— 而这正是这套 unit 存在的理由。

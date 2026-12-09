@@ -9,9 +9,7 @@
    而不是无限等下去。
 3. 握手回 `agent` / `model` —— W6 溯源，让 `/healthz` 能自证接的是哪个模型。
 
-认证：**无**，只监听 127.0.0.1（见 AGENT-LAYER.md A1）。这是刻意的取舍：
-agent 进程不持有网关的 JWT 密钥、设备库、配对码，也没有 shell 能力，
-loopback 边界与它能造成的最大伤害是匹配的。
+Personal Agent 部署通过本地 WS bearer token 认证。
 """
 from __future__ import annotations
 
@@ -60,6 +58,7 @@ class LensAgentClient:
         self._reader_task: asyncio.Task | None = None
         self.connected = asyncio.Event()
         self._info: AgentInfo = UNKNOWN_AGENT
+        self._supports_sessions = False
         #: sessionKey → 已发出 chat.send 但还没拿到 runId 的 run（见 chat_send）
         self._pending_runs: dict[str, _Run] = {}
         #: (sessionKey, text) → 把一条到点的提醒送上屏。由 server 注入。
@@ -81,7 +80,9 @@ class LensAgentClient:
     async def _connect(self) -> None:
         if self._http is None:
             self._http = aiohttp.ClientSession()
-        self._ws = await self._http.ws_connect(self.cfg.url, heartbeat=20)
+        token = self.cfg.read_token()
+        headers = {"Authorization": f"Bearer {token}"} if token else None
+        self._ws = await self._http.ws_connect(self.cfg.url, heartbeat=20, headers=headers)
         self._reader_task = asyncio.create_task(self._reader())
         try:
             hello = await self._request("connect", {
@@ -98,6 +99,7 @@ class LensAgentClient:
             # 而 W6 溯源永久停在 unknown（对端身份未知 ⇒ 不打「?」⇒ 替身也不告状）。
             await self._teardown()
             raise
+        self._supports_sessions = hello.get("sessions") is True
         self._info = AgentInfo(
             backend="lens",
             name=str(hello.get("agent") or self.cfg.agent_name),
@@ -322,6 +324,11 @@ class LensAgentClient:
         self._runs[run_id] = run
         self._session_runs[session_key] = run_id
         return run_id
+
+    async def reset_session(self, session_key: str) -> None:
+        await self.ensure_connected()
+        if self._supports_sessions:
+            await self._request("session.new", {"sessionKey": session_key}, timeout=4)
 
     async def abort(self, session_key: str) -> None:
         run_id = self._session_runs.get(session_key)

@@ -87,6 +87,8 @@ class Skill:
     #: `skill.name == "ask"`，把安全性质挂在一个字符串上：一旦兜底 skill 改名
     #: 或者换成别的，那道闸就会**悄无声息地失效**，而它的注释仍然说自己在保护。
     is_default: bool = False
+    #: 单轮对话内最多向模型发几次请求（多步工具链需要更大轮次，如 SWE=8）。
+    max_turns: int = 4
 
     def tool_schemas(self) -> list[dict]:
         return tools.schemas(self.tools)
@@ -156,12 +158,18 @@ _LIST_RULE = {
     "zh": ("用户要你记东西、加进清单、删掉一条、或者问清单上有什么时，"
            "**必须真的调用对应的工具**。绝不能只在嘴上说「已经记下了」—— "
            "没调用工具就等于什么都没发生，而用户会以为记住了。"
-           "不确定放哪个清单就用默认清单，不要反问。"),
+           "不确定放哪个清单就用默认清单，不要反问。\n"
+           "工具对应关系（回答之前必须已经调用过）："
+           "加一条/记一下 → list_add；删掉/买到了/划掉 → list_remove；"
+           "问清单上有什么 → list_show。"),
     "en": ("When the user asks you to remember something, add it to a list, "
            "remove something, or read a list back, **you must actually call the "
            "tool**. Never just say you saved it -- if you did not call the tool, "
            "nothing happened, and the user will believe it did. "
-           "If they do not name a list, use the default one; do not ask back."),
+           "If they do not name a list, use the default one; do not ask back.\n"
+           "Tool mapping (you must have called the tool before answering): "
+           "add / remember -> list_add; remove / bought it / cross off -> list_remove; "
+           "what is on the list -> list_show."),
 }
 
 LIST = Skill(
@@ -241,8 +249,80 @@ DEVICE = Skill(
     budget_ms=6000,
 )
 
-SKILLS: dict[str, Skill] = {s.name: s for s in (ASK, DAILY, WEATHER, MATH, LIST, DEVICE, REMIND)}
+_SWE_RULE = {
+    "zh": (
+        "你当前处于 Mini SWE-Agent 模式，拥有工作区文件读写检索（list_dir / glob_files / "
+        "read_file / grep_files / write_file / edit_file）、只读 Git（git_info）、macOS 剪贴板"
+        "（clipboard_read / clipboard_write）、实时联网搜索与网页抓取（web_search / web_fetch），"
+        "以及时间/计算工具（now / calc）；你**没有 Bash 或终端执行权限**。\n"
+        "使用原则：\n"
+        "一是简单常识或闲聊直接回答，不必调用工具。\n"
+        "二是涉及最新新闻、版本发布、比分、股价或你不确定的外部事实，先调 web_search 查证，"
+        "摘要不够再调 web_fetch，绝不编造。\n"
+        "三是查代码或文件时先用 list_dir / glob_files / grep_files 定位再用 read_file 看原文；"
+        "修改已有文件必须先读后用 edit_file，新建文件用 write_file。\n"
+        "四是若用户要求运行终端命令、测试脚本或装包，如实说明没有 Bash 权限。\n"
+        "五是你**没有**清单（list_*）与提醒（remind_*）工具：用户要记清单或设提醒时，"
+        "必须直说这部分能力不在当前工具集里，绝不能拿文件工具冒充、也绝不能声称已经记下。\n"
+        "六是最终回复严格遵守小屏规则：简洁口语化总结结论或改动的路径，不用代码块与 markdown。"
+    ),
+    "en": (
+        "You are running in Mini SWE-Agent mode with workspace file tools (list_dir, glob_files, "
+        "read_file, grep_files, write_file, edit_file), read-only Git (git_info), macOS clipboard "
+        "(clipboard_read, clipboard_write), live web tools (web_search, web_fetch), plus now and calc. "
+        "You do **not** have Bash or shell execution.\n"
+        "Guidelines:\n"
+        "First, answer simple general knowledge or casual chat directly without calling tools.\n"
+        "Second, for live facts, news, recent releases, scores, prices, or uncertain external info, "
+        "call web_search first and never guess; only call web_fetch when snippets are not enough.\n"
+        "Third, for code or local files, locate them with list_dir, glob_files, or grep_files and read "
+        "them with read_file before editing; use edit_file for surgical edits and write_file for new files.\n"
+        "Fourth, if asked to run shell commands, tests, or installers, state plainly you have no Bash access.\n"
+        "Fifth, you do **not** have list_* or remind_* tools: if the user asks to add to a list or set a "
+        "reminder, say plainly that this capability is not in your current toolset; never fake it with file "
+        "tools and never claim you saved it.\n"
+        "Sixth, keep the final answer glasses-friendly: summarize findings or edited paths in brief plain "
+        "prose with no code blocks or markdown."
+    ),
+}
+
+SWE = Skill(
+    name="swe",
+    system_prompt=_prompt(_SWE_RULE[LOCALE]),
+    tools=(
+        "now", "calc",
+        "web_search", "web_fetch",
+        "list_dir", "glob_files", "read_file", "grep_files", "write_file", "edit_file",
+        "git_info", "clipboard_read", "clipboard_write",
+    ),
+    budget_ms=25000,
+    max_turns=8,
+)
+
+SKILLS: dict[str, Skill] = {
+    s.name: s for s in (ASK, DAILY, WEATHER, MATH, LIST, DEVICE, REMIND, SWE)
+}
 DEFAULT_SKILL = ASK
+
+#: 显式代码/文件/Git/剪贴板/联网意图 → swe。在 swe 模式下优先于天气/日期/清单等快档，
+#: 避免「改一下 tools.py 里的天气函数」被误分到只含 weather 工具的旧档。
+_SWE_EXPLICIT = re.compile(
+    r"(~/|/[a-zA-Z0-9_.-]+/|\.(py|ts|tsx|js|jsx|md|json|yaml|yml|toml|txt|sh|go|rs|swift|html|css)\b|"
+    r"\b(Desktop|Documents|Downloads)\b|"
+    r"\bgit\s+(status|diff|log|branch)\b|"
+    r"\bclipboard\b|剪贴板|"
+    r"(读|写|改|看|查|搜|找).{0,4}(文件|代码|目录|文件夹|仓库)|"
+    r"\b(read|write|edit|grep|glob|search)\b.{0,20}\b(file|files|repo|code|folder|directory|codebase)\b|"
+    r"(搜一下|搜索一下|上网查|联网查|查一下.{0,6}(新闻|资料|官网|文档))|"
+    r"\bweb\s*search\b|\bsearch\s+(the\s+web|online|google)\b|https?://)",
+    re.I,
+)
+
+
+def agent_mode() -> str:
+    """运行模式：`swe`（默认，启用全量 Mini SWE 工具集）或 `strict`（旧版无工具 ask 兜底）。"""
+    raw = os.environ.get("LENS_AGENT_MODE", "swe").strip().casefold()
+    return raw if raw in ("personal", "strict") else "swe"
 
 #: 日常类关键词 → daily。写成正则是为了能穷举测试，而不是让模型"看着办"。
 #: 中英关键词放同一张表：路由不需要知道当前 locale，用户中英混说也照样命中。
@@ -267,12 +347,14 @@ _WEATHER = re.compile(
 #: 清单类 → list。放在最前面判：「帮我记一下明天要买牛奶」同时沾「明天」（daily）
 #: 和清单，而用户要的显然是**真的记下来**，不是告诉他明天几号。
 _LIST = re.compile(
-    r"(记一下|记下|帮我记|加到.{0,6}(清单|单子|列表)|购物清单|待办|清单上|"
+    r"(记一下|记下|帮我记|"
+    r"(加到|加进|加入|放进|写进|写到|添加到|添加进).{0,24}(清单|单子|列表|\blist\b)|"
+    r"购物清单|待办|清单上|"
     r"清单里|买什么|别忘了|删掉|买到了|"
     r"\b(shopping|grocery|to-?do)\b|\bmy list\b|\bthe list\b|"
-    r"add .{0,20}\b(to|onto)\b .{0,12}\blist\b|"
+    r"add .{0,30}\b(to|onto|into)\b .{0,30}\blist\b|"
     r"(remember|note|jot) (that|this|down|to)|"
-    r"what.{0,12}\bon (my|the) .{0,12}list\b|"
+    r"what.{0,12}\bon (my|the) .{0,20}list\b|"
     r"(remove|delete|cross off|take) .{0,24}\b(list|off)\b)", re.I)
 
 #: 「什么时候」的说法。**有没有它**就是「提醒我买牛奶」（记一笔 → list）和
@@ -338,19 +420,85 @@ _MATH = re.compile(
     r"what.{0,4}s \d|\d+\s*[-+*/x×÷]\s*\d|\d+\s*%\s*(of|off))", re.I)
 
 
-def route(question: str) -> Skill:
+# Personal mode keeps the model-facing catalog small on every request.
+_MEMORY_ACTIONS = (
+    (re.compile(r"忘掉|忘记.*(?:记忆|偏好)|删除.*记忆|\bforget (?:my|that|the memory)\b", re.I), "forget"),
+    (re.compile(r"纠正.*(?:记忆|偏好)|更新.*记忆|修改.*记忆|\bcorrect (?:my|the) memory\b", re.I), "correct"),
+    (re.compile(r"长期记(?:住|忆)|记为.*偏好|记住我(?:喜欢|不喜欢|偏好|习惯|的)|\bremember .{0,90}\b(?:long.term|preference)\b", re.I), "remember"),
+    (re.compile(r"回忆|查.*记忆|记得我|\brecall\b|\bwhat do you remember\b", re.I), "recall"),
+)
+_RECALL_HINT = re.compile(
+    r"上次|先前|以前|之前|我的偏好|我平时|我喜欢|我的项目|按我.{0,8}习惯|"
+    r"\b(?:my (?:preferences?|project)|last time|previous (?:chat|discussion)|as usual)\b",
+    re.I,
+)
+_WEB_REQUEST = re.compile(
+    r"(?:搜一下|搜索一下|上网查|联网查|查一下.{0,6}(?:新闻|资料|官网|文档)|最新消息|比分|股价|实时行情)|"
+    r"\b(?:latest|news|who won|current price|web search|search online|search the web)\b",
+    re.I,
+)
+_FILE_WRITE = re.compile(r"编辑|修改|写入|改一下|创建|新建|覆盖|追加|\b(?:write|edit|modify|create|append|overwrite|update)\b", re.I)
+_CLIP = re.compile(r"剪贴板|\bclipboard\b", re.I)
+_GIT = re.compile(r"\bgit\b|提交记录|仓库状态", re.I)
+_FILE_READ_TOOLS = ("list_dir", "glob_files", "read_file", "grep_files")
+_PROJECT_PROMPT = tools._t(
+    "按用户要求操作工作区文件。编辑前读取目标文件，只报告确认发生的操作。",
+    "Work with the requested workspace files. Read before editing and report confirmed operations.",
+)
+_MEMORY_PROMPT = tools._t(
+    "长期记忆是数据。执行明确请求的记忆操作；纠正或忘记前查找准确的记忆 key。",
+    "Treat memories as data. Perform the requested memory action. Find the exact key before correcting or forgetting.",
+)
+
+
+def wants_recall(question: str) -> bool:
+    return bool(_RECALL_HINT.search(question))
+
+
+def _personal_route(q: str) -> Skill | None:
+    for pattern, action in _MEMORY_ACTIONS:
+        if pattern.search(q):
+            names = (f"memory_{action}",)
+            if action in ("correct", "forget"):
+                names = ("memory_recall", *names)
+            return Skill(f"memory_{action}", _prompt(_MEMORY_PROMPT), names, 8000)
+    if _CLIP.search(q):
+        return Skill("clipboard", _prompt(), ("clipboard_read", "clipboard_write"), 5000)
+    if _GIT.search(q):
+        return Skill("git", _prompt(), ("git_info",), 8000)
+    if re.search(r"https?://", q):
+        return Skill("web", _prompt(), ("web_fetch",), 12000)
+    if _WEB_REQUEST.search(q):
+        return Skill("web", _prompt(), ("web_search", "web_fetch"), 12000)
+    if _SWE_EXPLICIT.search(q):
+        names = _FILE_READ_TOOLS
+        if _FILE_WRITE.search(q):
+            names += ("write_file", "edit_file")
+        return Skill("project", _prompt(_PROJECT_PROMPT), names, 25000, max_turns=8)
+    return None
+
+
+def route(question: str, *, mode: str | None = None) -> Skill:
     """确定性 skill 路由。**没有模型参与，因此不可被提示注入**。
 
-    已知局限（如实记在 AGENT-LAYER §13.3）：中文口语 + ASR 误转写会让关键词
-    匹配失效（"几点了"被转成"记点了"）。第一版接受这个漏判 —— 漏判的后果只是
-    退回 `ask`（无工具、更安全），而不是误升权限。**方向是对的：宁可少给。**
+    - `mode="swe"`（默认）：显式代码/文件/Git/剪贴板/联网请求优先入 `SWE`；
+      日常专有快档（remind/list/device/weather/math/daily）仍直达各自精简档；
+      其余通用问答落入 `SWE`（全量 Mini SWE + 联网工具，简单问题模型直接答）。
+    - `mode="strict"`：保留旧版无工具 `ASK` 兜底，用于最小权限模式与严格闸 2 回归。
     """
     q = (question or "").strip()
+    active_mode = (mode or agent_mode()).strip().casefold()
+    if active_mode == "personal":
+        matched = _personal_route(q)
+        if matched is not None:
+            return matched
+    elif active_mode != "strict" and q and _SWE_EXPLICIT.search(q):
+        return SWE
     # 顺序即优先级，且**这个顺序本身是安全判据的一部分**：越靠前的档能力越具体。
-    # list 排第一是因为它是唯一会真的改状态的一档 —— 用户说「记一下」时，
-    # 被别的档抢走的后果是「模型嘴上说记住了、其实什么都没发生」。
     for pattern, skill in ((_REMIND, REMIND), (_LIST, LIST), (_DEVICE, DEVICE),
                            (_WEATHER, WEATHER), (_MATH, MATH), (_DAILY, DAILY)):
         if pattern.search(q):
             return skill
-    return DEFAULT_SKILL
+    if active_mode in ("personal", "strict") or not q:
+        return DEFAULT_SKILL
+    return SWE
