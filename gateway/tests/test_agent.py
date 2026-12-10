@@ -361,11 +361,11 @@ class TestLoop:
         assert out.startswith("光会偏"), f"已上屏的正文被丢掉了：{out!r}"
         assert "429" not in out, "原始异常串不该出现在眼镜上"
 
-    async def test_history_is_bounded(self):
+    async def test_short_history_keeps_all_complete_turns(self):
         loop = AgentLoop(FakeLLM(*[LLMReply(text=f"答{i}") for i in range(10)]))
         for i in range(10):
             await loop.run(ChatRequest(session_key="s", message=f"问{i}"), _noop_emit)
-        assert len(loop.history["s"]) <= 6, "眼镜对话不需要长记忆，短历史也让缓存前缀更稳"
+        assert [turn.answer for turn in loop.history["s"].turns] == [f"答{i}" for i in range(10)]
 
     async def test_reset_clears_only_that_session(self):
         loop = AgentLoop(FakeLLM(LLMReply(text="a"), LLMReply(text="b")))

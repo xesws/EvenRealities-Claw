@@ -26,8 +26,8 @@ class LLMReply:
     finish_reason: str = ""
     #: 只用于诊断与断言。**永远不会**被下发到眼镜，见 `deepseek.py` 的说明。
     reasoning_chars: int = 0
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
 
     def as_message(self) -> dict:
         msg: dict = {"role": "assistant", "content": self.text or None}
@@ -42,5 +42,5 @@ class LLMProvider(Protocol):
 
     async def complete(self, messages: list[dict], tools: list[dict], *,
                        sink: DeltaSink | None = None,
-                       timeout: float = 30.0) -> LLMReply: ...
+                       timeout: float = 30.0, max_tokens: int | None = None) -> LLMReply: ...
     async def close(self) -> None: ...

@@ -6,7 +6,7 @@ import re
 import time
 import unicodedata
 
-from lens_agent.storage import Database, index_text, search_query
+from lens_agent.storage import CREDENTIAL, Database, index_text, search_query
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS source_turns (
@@ -25,11 +25,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_index USING fts5(key UNINDEXED, tokens
 KINDS = frozenset(("preference", "project", "fact"))
 CONTINUE_PROJECT = re.compile(
     r"(继续|接着).{0,8}(上次|上回|先前|之前)|\b(?:continue|resume) .{0,24}(?:last time|previous project)\b",
-    re.I,
-)
-CREDENTIAL = re.compile(
-    r"-----BEGIN [^-]+PRIVATE KEY-----|\b(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{12,}"
-    r"|\b(?:api[_ -]?key|password|secret|token)\s*[:=]\s*\S+|(?:密码|密钥)\s*[:：=]\s*\S+",
     re.I,
 )
 

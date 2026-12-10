@@ -6,7 +6,6 @@ import hmac
 import json
 import logging
 import os
-from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +13,7 @@ from aiohttp import WSMsgType, web
 
 from . import skills, tools, workspace
 from .audit import Audit
+from .context import GAP_EN, GAP_ZH, estimate
 from .llm import DeepSeekProvider, MissingApiKey
 from .loop import AgentLoop, ChatRequest
 from .memory_client import MemoryClient
@@ -71,13 +71,14 @@ class LensAgentServer:
         return app
 
     async def _sync_memory(self, _app):
-        task = asyncio.create_task(self.memory.sync(self.sessions))
+        sync = asyncio.create_task(self.memory.sync(self.sessions))
+        compact = asyncio.create_task(self.memory.compact_conversations(self.sessions, self.loop.context_budget))
         try:
             yield
         finally:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
+            sync.cancel()
+            compact.cancel()
+            await asyncio.gather(sync, compact, return_exceptions=True)
 
     async def _on_cleanup(self, _app: web.Application) -> None:
         self.reminders.cancel_all()
@@ -262,7 +263,6 @@ class LensAgentServer:
                 if chat.conversation_id in self._run_conversations.values():
                     await self._err(ws, req_id, "busy", "该会话上一轮还在跑")
                     return
-                chat.prior_messages = await self.sessions.run(self.sessions.history, chat.conversation_id)
                 self._run_conversations[session_key] = chat.conversation_id
             if ws in self._conns:
                 self._session_ws[session_key] = ws
@@ -281,8 +281,10 @@ class LensAgentServer:
         if self.sessions is None:
             return True
         try:
+            compact = chat.context_omitted or (chat.context_estimate > 0 and
+                      chat.context_estimate + estimate(answer) >= self.loop.context_budget.trigger)
             await self.sessions.run(self.sessions.record, chat.conversation_id, chat.run_id,
-                                    chat.message, answer, status, chat.extract)
+                                    chat.message, answer, status, chat.extract, compact)
         except Exception as exc:
             log.warning("Turn %s save failed: %s", chat.run_id, type(exc).__name__)
             return False
@@ -325,8 +327,16 @@ class LensAgentServer:
             await emit(state, payload)
 
         try:
+            if self.sessions is not None and chat.conversation_id is not None:
+                chat.context = await self.sessions.run(self.sessions.context, chat.conversation_id,
+                                                       chat.message, self.loop.context_budget)
+                log.info("run %s context_load_ms=%.1f raw_turns=%d has_summary=%s", chat.run_id,
+                         (asyncio.get_running_loop().time() - started) * 1000,
+                         len(chat.context.turns), bool(chat.context.summary))
             text = await self.loop.run(chat, self._wrap(chat, measured_emit))
             saved = await self._save_turn(chat, text, chat.status)
+            if chat.context_omitted:
+                text += tools._t(GAP_ZH, GAP_EN)
             if not saved:
                 text += tools._t("（会话未保存）", " (Turn not saved.)")
             if chat.session_key not in self._aborted:

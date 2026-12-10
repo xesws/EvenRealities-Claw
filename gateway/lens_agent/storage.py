@@ -8,6 +8,12 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+CREDENTIAL = re.compile(
+    r"-----BEGIN [^-]+PRIVATE KEY-----|\b(?:sk-|ghp_|gho_|github_pat_|xox[baprs]-)[A-Za-z0-9_-]{12,}"
+    r"|\b(?:api[_ -]?key|password|secret|token)\s*[:=]\s*\S+|(?:密码|密钥)\s*[:：=]\s*\S+",
+    re.I,
+)
+
 
 def secret(name: str) -> str:
     path = os.environ.get(f"{name}_FILE")

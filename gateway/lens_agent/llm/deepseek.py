@@ -64,6 +64,14 @@ class DeepSeekProvider:
         self.model = model or os.environ.get("LENS_LLM_MODEL") or DEFAULT_MODEL
         self.base_url = (base_url or os.environ.get("LENS_LLM_BASE_URL")
                          or DEFAULT_BASE_URL).rstrip("/")
+        limit = os.environ.get("LENS_LLM_CONTEXT_LIMIT", "").strip()
+        self.context_limit = int(limit) if limit else None
+        if self.context_limit is not None and self.context_limit <= 0:
+            raise ValueError("LENS_LLM_CONTEXT_LIMIT must be a positive token count")
+        if self.context_limit is None and self.base_url in (DEFAULT_BASE_URL, DEFAULT_BASE_URL + "/v1"):
+            if self.model in ("deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash",
+                              "deepseek-v4-flash-vision-exp"):
+                self.context_limit = 1_048_576
         self._key = api_key or read_api_key()
         self._http: aiohttp.ClientSession | None = None
 
@@ -89,7 +97,7 @@ class DeepSeekProvider:
 
     async def complete(self, messages: list[dict], tools: list[dict], *,
                        sink: DeltaSink | None = None,
-                       timeout: float = 30.0) -> LLMReply:
+                       timeout: float = 30.0, max_tokens: int | None = None) -> LLMReply:
         body: dict = {
             "model": self.model,
             "messages": messages,
@@ -99,6 +107,8 @@ class DeepSeekProvider:
         }
         if tools:
             body["tools"] = tools
+        if max_tokens is not None:
+            body["max_tokens"] = max_tokens
 
         reply = LLMReply()
         frags: dict[int, ToolCall] = {}      # index → 累积中的工具调用
@@ -118,9 +128,11 @@ class DeepSeekProvider:
                     chunk = json.loads(payload)
                 except json.JSONDecodeError:
                     continue
-                if usage := chunk.get("usage"):
-                    reply.prompt_tokens = usage.get("prompt_tokens", 0)
-                    reply.completion_tokens = usage.get("completion_tokens", 0)
+                if isinstance(usage := chunk.get("usage"), dict):
+                    prompt = usage.get("prompt_tokens")
+                    completion = usage.get("completion_tokens")
+                    reply.prompt_tokens = prompt if type(prompt) is int else None
+                    reply.completion_tokens = completion if type(completion) is int else None
                 for choice in chunk.get("choices") or []:
                     await self._consume(choice, reply, frags, sink)
 

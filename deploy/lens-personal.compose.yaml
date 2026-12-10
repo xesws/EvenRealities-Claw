@@ -17,6 +17,7 @@ x-model: &model
   LENS_LLM_API_KEY_FILE: /run/secrets/llm_api_key
   LENS_LLM_MODEL: "${LENS_LLM_MODEL:-}"
   LENS_LLM_BASE_URL: "${LENS_LLM_BASE_URL:-}"
+  LENS_LLM_CONTEXT_LIMIT: "${LENS_LLM_CONTEXT_LIMIT:-}"
   TZ: "${TZ:-UTC}"
 
 services:

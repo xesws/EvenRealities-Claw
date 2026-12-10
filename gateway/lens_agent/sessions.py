@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 
+from .context import (EXCERPT_LIMIT, HISTORY_HINT, CompactionJob, ContextTurn, ConversationContext,
+                      PromptBudget, valid_summary, wire_cost)
 from .storage import Database, index_text, search_query
 
 SCHEMA = """
@@ -27,6 +30,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS history_index USING fts5(
 CREATE TABLE IF NOT EXISTS outbox (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS conversation_context (
+    conversation TEXT PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+    covered INTEGER NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
+    due REAL, attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS context_due ON conversation_context(due) WHERE due IS NOT NULL;
 """
 
 
@@ -50,21 +59,103 @@ class Sessions(Database):
         with self.conn:
             return self._new(device, "")
 
-    def history(self, cid: str) -> list[dict]:
+    def _recent(self, cid: str, covered: int, hard: int,
+                retain: int | None = None) -> tuple[list[ContextTurn], int | None]:
         rows = self.conn.execute(
-            """SELECT question, answer FROM turns WHERE conversation=? AND status='complete'
-               ORDER BY rowid DESC LIMIT 3""", (cid,)
-        ).fetchall()
-        history = []
-        for row in reversed(rows):
-            history.extend([
-                {"role": "user", "content": row["question"][-600:]},
-                {"role": "assistant", "content": row["answer"][-600:]},
-            ])
-        return history
+            """SELECT rowid, question, answer FROM turns
+               WHERE conversation=? AND rowid>? AND status='complete' ORDER BY rowid DESC""",
+            (cid, covered),
+        )
+        recent = []
+        for row in rows:
+            turn = ContextTurn(*row)
+            if turn.cost > hard or (retain is not None and recent and turn.estimated > retain):
+                return list(reversed(recent)), turn.rowid
+            recent.append(turn)
+            hard -= turn.cost
+            if retain is not None:
+                retain -= turn.estimated
+        return list(reversed(recent)), None
+
+    def _excerpts(self, cid: str, before: int, text: str) -> str:
+        query = search_query(HISTORY_HINT.sub(" ", text))
+        if not before or not query:
+            return ""
+        terms = sorted((token.strip('"') for token in query.split(" OR ")), key=len, reverse=True)
+        rows = self.conn.execute(
+            """SELECT t.question, t.answer FROM history_index JOIN turns t ON t.rowid=history_index.rowid
+               WHERE history_index MATCH ? AND history_index.conversation=? AND t.rowid<=?
+                 AND t.status='complete' ORDER BY rank, t.rowid DESC LIMIT 3""", (query, cid, before),
+        )
+        excerpts = []
+        for row in rows:
+            source = f"User: {row['question']}\nAssistant: {row['answer']}"
+            matches = (re.search(re.escape(term), source, re.I) for term in terms)
+            match = next((m for m in matches if m is not None), None)
+            start = max(0, match.start() - 150) if match else 0
+            end = start + 550
+            excerpt = ("…" if start else "") + source[start:end] + ("…" if end < len(source) else "")
+            if wire_cost("\n\n".join([*excerpts, excerpt])) <= EXCERPT_LIMIT:
+                excerpts.append(excerpt)
+            elif not excerpts:
+                excerpts.append(excerpt[:350] + "…")
+        return "\n\n".join(excerpts)
+
+    def context(self, cid: str, query: str, budget: PromptBudget) -> ConversationContext:
+        row = self.conn.execute(
+            "SELECT covered, summary FROM conversation_context WHERE conversation=?", (cid,),
+        ).fetchone()
+        covered, summary = row if row else (0, "")
+        turns, excluded = self._recent(cid, covered, budget.limit)
+        excerpts = self._excerpts(cid, excluded or covered, query) if HISTORY_HINT.search(query) else ""
+        return ConversationContext(turns, summary, excerpts, excluded is not None)
+
+    def next_compaction(self, budget: PromptBudget, now: float) -> CompactionJob | None:
+        row = self.conn.execute(
+            "SELECT * FROM conversation_context WHERE due<=? ORDER BY due, conversation LIMIT 1", (now,),
+        ).fetchone()
+        if row is None:
+            return None
+        cid, covered = row["conversation"], row["covered"]
+        _, boundary = self._recent(cid, covered, budget.limit, budget.retain)
+        if boundary is None:
+            with self.conn:
+                self.conn.execute("UPDATE conversation_context SET due=NULL, attempts=0 WHERE conversation=?", (cid,))
+            return None
+        rows = self.conn.execute(
+            """SELECT rowid, question, answer FROM turns WHERE conversation=?
+               AND rowid>? AND rowid<=? AND status='complete' ORDER BY rowid""", (cid, covered, boundary),
+        )
+        batch = []
+        spare = min(24_000, budget.limit // 2)
+        for item in rows:
+            turn = ContextTurn(*item)
+            if batch and turn.cost > spare:
+                break
+            batch.append(turn)
+            spare -= turn.cost
+        return CompactionJob(cid, covered, row["summary"], row["attempts"], batch)
+
+    def finish_compaction(self, job: CompactionJob, summary: str, now: float) -> bool:
+        if not valid_summary(summary):
+            raise ValueError("Invalid conversation summary")
+        with self.conn:
+            return bool(self.conn.execute(
+                """UPDATE conversation_context SET summary=?, covered=?, due=?, attempts=0
+                   WHERE conversation=? AND covered=?""",
+                (summary, job.turns[-1].rowid, now, job.conversation, job.covered),
+            ).rowcount)
+
+    def retry_compaction(self, job: CompactionJob, now: float) -> None:
+        with self.conn:
+            self.conn.execute(
+                """UPDATE conversation_context SET due=?, attempts=attempts+1
+                   WHERE conversation=? AND covered=?""",
+                (now + min(300, 5 * 2 ** min(job.attempts, 6)), job.conversation, job.covered),
+            )
 
     def record(self, cid: str, turn_id: str, question: str, answer: str, status: str,
-               extract: bool) -> None:
+               extract: bool, compact: bool = False) -> None:
         with self.conn:
             row = self.conn.execute(
                 "INSERT OR IGNORE INTO turns VALUES(?,?,?,?,?)",
@@ -82,6 +173,12 @@ class Sessions(Database):
             )
             if extract and status == "complete":
                 self._enqueue({"id": turn_id, "conversation": cid, "text": question[:1200]})
+            if compact:
+                self.conn.execute(
+                    """INSERT INTO conversation_context(conversation,due) VALUES(?,?)
+                       ON CONFLICT(conversation) DO UPDATE SET due=excluded.due WHERE due IS NULL""",
+                    (cid, time.time()),
+                )
 
     def _enqueue(self, event: dict) -> None:
         self.conn.execute("INSERT INTO outbox(payload) VALUES(?)", (json.dumps(event),))
@@ -99,7 +196,7 @@ class Sessions(Database):
                 return {"id": self._new(device, text.strip())}
             if action == "list":
                 rows = self.conn.execute(
-                    """SELECT c.*, c.id=a.id AND a.id IS NOT NULL AS active
+                    """SELECT c.id,c.title,c.updated,c.archived, c.id=a.id AND a.id IS NOT NULL AS active
                        FROM conversations c LEFT JOIN active a ON a.device=?
                        ORDER BY c.archived, c.updated DESC, c.id LIMIT 51 OFFSET ?""", (device, offset)
                 )
