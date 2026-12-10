@@ -9,7 +9,7 @@ import shutil
 from pathlib import Path
 
 from . import workspace
-from .tools import Capability, Tool, _t
+from .tools import Capability, Tool, _t, registered_tool
 
 _MAX_READ_BYTES = 2 * 1024 * 1024     # 拒绝 >2MB 单文件（防止大日志/二进制撑爆上下文）
 _MAX_READ_CHARS = 12_000
@@ -72,28 +72,10 @@ async def _list_dir(args: dict) -> str:
     return header + ("\n" + "\n".join(rows) if rows else "\n(empty)")
 
 
-LIST_DIR = Tool(
+LIST_DIR = registered_tool(
     name="list_dir",
-    description=_t(
-        "列出工作区目录里的文件与子目录。不传 path 时返回允许访问的根目录和项目清单。",
-        "List files and subdirectories in a workspace directory. Omit path to see "
-        "allowed workspace roots and top-level projects.",
-    ),
     capability=Capability.READ,
     budget_ms=2000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {
-                "type": "string",
-                "description": "Directory path (absolute, ~/..., or relative to workspace). Omit for overview.",
-            },
-            "max_entries": {
-                "type": "integer",
-                "description": "Max entries to return (default 50, max 100).",
-            },
-        },
-    },
     handler=_list_dir,
     label=_t("看目录", "List"),
 )
@@ -175,24 +157,10 @@ async def _glob_files(args: dict) -> str:
     return header + "\n" + "\n".join(rels)
 
 
-GLOB_FILES = Tool(
+GLOB_FILES = registered_tool(
     name="glob_files",
-    description=_t(
-        "按通配符查找工作区内的文件（按最近修改时间倒序），例如 '**/*.py' 或 '*config*'。",
-        "Find files in the workspace by glob pattern, sorted by most recently modified "
-        "(e.g. '**/*.py' or '*config*').",
-    ),
     capability=Capability.READ,
     budget_ms=3000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "pattern": {"type": "string", "description": "Glob pattern, e.g. '**/*.py' or '*.md'."},
-            "path": {"type": "string", "description": "Base directory to search. Omit for default workspace."},
-            "limit": {"type": "integer", "description": "Max files to return (default 40, max 100)."},
-        },
-        "required": ["pattern"],
-    },
     handler=_glob_files,
     label=_t("找文件", "Find"),
 )
@@ -248,24 +216,10 @@ async def _read_file(args: dict) -> str:
     return header + "\n" + "\n".join(out_lines)
 
 
-READ_FILE = Tool(
+READ_FILE = registered_tool(
     name="read_file",
-    description=_t(
-        "读取工作区内文本文件的内容（带行号）。支持 start_line 和 max_lines 分段阅读。",
-        "Read a text file inside the workspace with line numbers. Supports start_line "
-        "and max_lines for pagination.",
-    ),
     capability=Capability.READ,
     budget_ms=2000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "Path to the file inside allowed workspace roots."},
-            "start_line": {"type": "integer", "description": "1-based starting line number (default 1)."},
-            "max_lines": {"type": "integer", "description": "Max lines to read (default 120, max 300)."},
-        },
-        "required": ["path"],
-    },
     handler=_read_file,
     label=_t("读文件", "Read"),
 )
@@ -392,26 +346,10 @@ async def _grep_files(args: dict) -> str:
     return f"Matches in {base} ({len(hits)}):\n{body}"
 
 
-GREP_FILES = Tool(
+GREP_FILES = registered_tool(
     name="grep_files",
-    description=_t(
-        "在工作区文件或目录中按关键词/正则搜索文本内容，返回文件路径、行号与命中行。",
-        "Search text or regex across workspace files, returning file path, line number "
-        "and matching line.",
-    ),
     capability=Capability.READ,
     budget_ms=3000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "pattern": {"type": "string", "description": "Text or regex pattern to search for."},
-            "path": {"type": "string", "description": "Directory or file to search. Omit for default workspace."},
-            "glob": {"type": "string", "description": "Optional file filter such as '*.py' or '*.ts'."},
-            "ignore_case": {"type": "boolean", "description": "Case-insensitive search (default true)."},
-            "max_matches": {"type": "integer", "description": "Max matching lines (default 30, max 60)."},
-        },
-        "required": ["pattern"],
-    },
     handler=_grep_files,
     label=_t("搜代码", "Grep"),
 )
@@ -424,26 +362,26 @@ async def _write_file(args: dict) -> str:
     raw = str(args.get("path") or "").strip()
     content = args.get("content")
     if not isinstance(content, str):
-        return _t("content 必须是字符串。", "content must be a string.")
+        raise ValueError(_t("content 必须是字符串。", "content must be a string."))
     if len(content.encode("utf-8")) > _MAX_WRITE_BYTES:
-        return _t("写入内容超过 512KB 上限。", "Content exceeds the 512KB write limit.")
+        raise ValueError(_t("写入内容超过 512KB 上限。", "Content exceeds the 512KB write limit."))
 
     mode = str(args.get("mode") or "create").strip().casefold()
     if mode not in ("create", "overwrite", "append"):
-        return _t(
+        raise ValueError(_t(
             f"不支持的写入模式：{mode}（仅支持 create / overwrite / append）。",
             f"Unsupported mode {mode!r}; expected create, overwrite, or append.",
-        )
+        ))
 
     target = workspace.resolve_path(raw, for_write=True)
     if target.exists() and target.is_dir():
-        return _t(f"目标是目录，无法写入：{target}", f"Target is a directory: {target}")
+        raise ValueError(_t(f"目标是目录，无法写入：{target}", f"Target is a directory: {target}"))
 
     if mode == "create" and target.exists():
-        return _t(
+        raise ValueError(_t(
             f"文件已存在：{target}。如需覆盖请传 mode='overwrite'，局部修改请用 edit_file。",
             f"File already exists: {target}. Pass mode='overwrite' to replace it, or use edit_file.",
-        )
+        ))
 
     if mode == "append" and target.exists():
         existing = target.read_text(encoding="utf-8", errors="replace")
@@ -460,28 +398,10 @@ async def _write_file(args: dict) -> str:
     )
 
 
-WRITE_FILE = Tool(
+WRITE_FILE = registered_tool(
     name="write_file",
-    description=_t(
-        "在允许的工作区目录内创建、覆盖或追加文本文件（默认 create，避免误覆盖已有文件）。",
-        "Create, overwrite, or append a text file inside allowed workspace roots "
-        "(defaults to mode='create' to avoid accidental overwrite).",
-    ),
     capability=Capability.WRITE,
     budget_ms=2000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "File path inside allowed workspace roots."},
-            "content": {"type": "string", "description": "UTF-8 text content to write."},
-            "mode": {
-                "type": "string",
-                "enum": ["create", "overwrite", "append"],
-                "description": "Write mode: create (fail if exists, default), overwrite, or append.",
-            },
-        },
-        "required": ["path", "content"],
-    },
     handler=_write_file,
     label=_t("写文件", "Write"),
     resources=workspace.workspace_resources(),
@@ -496,37 +416,37 @@ async def _edit_file(args: dict) -> str:
     old_text = args.get("old_text")
     new_text = args.get("new_text")
     if not isinstance(old_text, str) or not old_text:
-        return _t("old_text 必须是非空字符串。", "old_text must be a non-empty string.")
+        raise ValueError(_t("old_text 必须是非空字符串。", "old_text must be a non-empty string."))
     if not isinstance(new_text, str):
-        return _t("new_text 必须是字符串。", "new_text must be a string.")
+        raise ValueError(_t("new_text 必须是字符串。", "new_text must be a string."))
     replace_all = bool(args.get("replace_all", False))
 
     target = workspace.resolve_path(raw, for_write=True)
     if not target.exists():
-        return _t(f"文件不存在：{target}", f"File not found: {target}")
+        raise ValueError(_t(f"文件不存在：{target}", f"File not found: {target}"))
     if target.is_dir():
-        return _t(f"目标是目录：{target}", f"Target is a directory: {target}")
+        raise ValueError(_t(f"目标是目录：{target}", f"Target is a directory: {target}"))
     if target.stat().st_size > _MAX_READ_BYTES or _is_binary(target):
-        return _t(f"不支持编辑大文件或二进制文件：{target.name}", f"Cannot edit binary or >2MB file: {target.name}")
+        raise ValueError(_t(f"不支持编辑大文件或二进制文件：{target.name}", f"Cannot edit binary or >2MB file: {target.name}"))
 
     original = target.read_text(encoding="utf-8")
     count = original.count(old_text)
     if count == 0:
-        return _t(
+        raise ValueError(_t(
             f"在 {target.name} 中未找到要替换的 old_text，请先 read_file 核对原文。",
             f"old_text was not found in {target.name}; call read_file to inspect exact lines.",
-        )
+        ))
     if count > 1 and not replace_all:
-        return _t(
+        raise ValueError(_t(
             f"old_text 在 {target.name} 中出现了 {count} 次。请补充上下文使其唯一，或传 replace_all=true。",
             f"old_text matched {count} times in {target.name}; add surrounding context or set replace_all=true.",
-        )
+        ))
 
     first_pos = original.find(old_text)
     first_line = original[:first_pos].count("\n") + 1
     updated = original.replace(old_text, new_text) if replace_all else original.replace(old_text, new_text, 1)
     if len(updated.encode("utf-8")) > _MAX_WRITE_BYTES:
-        return _t("修改后文件超过 512KB 上限。", "Edited file exceeds 512KB limit.")
+        raise ValueError(_t("修改后文件超过 512KB 上限。", "Edited file exceeds 512KB limit."))
 
     workspace.atomic_write_text(target, updated)
     replaced = count if replace_all else 1
@@ -536,25 +456,10 @@ async def _edit_file(args: dict) -> str:
     )
 
 
-EDIT_FILE = Tool(
+EDIT_FILE = registered_tool(
     name="edit_file",
-    description=_t(
-        "精确替换已有文件里的某段文本（先用 read_file 确认原文再调用）。默认要求 old_text 唯一匹配。",
-        "Surgically replace an exact substring in an existing workspace file "
-        "(read the file first). Requires a unique match unless replace_all=true.",
-    ),
     capability=Capability.WRITE,
     budget_ms=2000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "path": {"type": "string", "description": "Existing file path inside allowed workspace roots."},
-            "old_text": {"type": "string", "description": "Exact text block to find and replace."},
-            "new_text": {"type": "string", "description": "Replacement text (empty string deletes old_text)."},
-            "replace_all": {"type": "boolean", "description": "Replace every occurrence (default false)."},
-        },
-        "required": ["path", "old_text", "new_text"],
-    },
     handler=_edit_file,
     label=_t("改文件", "Edit"),
     resources=workspace.workspace_resources(),

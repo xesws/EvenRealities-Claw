@@ -6,6 +6,12 @@
 > 状态：**P0–P2 已实现并接入**（`gateway/lens_agent/`，M6）。P3（容器隔离演练）未做。
 > 实现过程中有一处偏离设计，理由记在 §6.2；设计阶段的四个问号已实测，结果在 §13.1。
 > 本文描述的是现状，未落地的部分都已就地标注。
+>
+> **2026-12 更新**：默认 `LENS_AGENT_MODE=swe` 下，注册表已扩到 **23 个工具 / 8 个 skill**，
+> 新增工作区文件读写、只读 Git、剪贴板读写、联网搜索与网页抓取。新增写路径不再靠
+> 「import 期钉死文件」约束，而由 `workspace.py` 的运行期沙盒（四个根目录、符号链接解析、
+> 密钥文件黑名单）约束。§9 的 12 工具 / 7 skill 表是 v1 基线，最新清单以
+> `lens_agent/tools.describe()` 与 README 为准。
 
 ---
 
@@ -312,26 +318,13 @@ class LLMProvider(Protocol):
 | thinking 模式限制 | `temperature` / `top_p` / `presence_penalty` / `frequency_penalty` 全部失效 | 别指望用温度控制风格，只能靠 prompt |
 | 定价（每 1M） | 输入 cache miss $0.22–0.44、cache hit $0.007–0.014、输出 $0.66–1.32 | 峰谷两档，峰值为 UTC 01–04 与 06–10（周一至周五） |
 
-### 7.1 默认必须关掉 thinking
+### 7.1 主 Agent 按请求选择思考强度
 
-这是本节最重要的一条。DeepSeek **默认开启 thinking 且 effort 为 high**，
-而眼镜场景的问题（「现在几点」「今天天气」「记一下这件事」）绝大多数不需要推理。
-若照默认值跑，S4 思考态会显著变长，直接破坏 §10 的延迟预算。
-
-因此配置默认值定为：
-
-```jsonc
-{
-  "llm": {
-    "model": "deepseek-v4-flash",
-    "thinking": { "type": "disabled" },   // 默认关，由 skill 按需打开
-    "stream": true
-  }
-}
-```
-
-`thinking` 由 **skill 决定**（§9）：`ask` / `daily` / `capture` 全部关闭；
-未来若出现需要推理的 skill，在该 skill 上单独开启并放宽 `budgetMs`。
+主 Agent 显式发送 `thinking.type=enabled`，默认发送 `reasoning_effort=medium`。
+写代码或命中「思考一下」「但是」「话说」「接下来」「计划」等关键词时发送 `max`。
+同一用户轮内的所有工具子轮次使用相同强度。整轮仍受调用方的 `budgetMs` 上限约束。
+工具续接需要在本轮保留 `reasoning_content`。持久化会话和眼镜渲染只使用可见回复。
+后台记忆抽取、精炼和会话摘要继续使用非思考模式。
 
 ### 7.2 缓存前缀必须字节稳定
 
@@ -364,7 +357,14 @@ class Capability(str, Enum):
 没有 shell、没有任意文件读写、没有代码执行、没有网络任意请求。
 新增工具若无法归入这两类，说明它不该出现在眼镜 agent 里。
 
-### 闸 2 — 写能力绑定在 skill 上，且 skill 路由由代码决定
+### Personal Agent 的工具调用
+
+Docker 部署的 `personal` 模式向模型提供一个 `dispatch` 函数。每轮附带允许使用的工具名和简短参数签名。
+模型基于完整对话自行选择工具，也可以用 `describe=true` 读取指定工具的完整 JSON Schema。
+`gateway/lens_agent/tool_registry.json` 定义业务工具参数，Python 注册对应的处理函数和资源限制。
+派发器校验名称、参数和运行时权限，工作区工具在实际读写前检查路径。HUD 和审计记录显示实际调用的工具名。
+
+### 旧式 skill 模式的工具白名单
 
 **这是最关键的一条安全设计。**
 
@@ -491,7 +491,7 @@ class Capability(str, Enum):
 
 ### 9.2 Skill 定义
 
-skill 是「系统提示 + 工具子集 + 预算 + thinking 开关」的打包：
+skill 是系统提示、工具子集和预算的组合。
 
 ```python
 @dataclass(frozen=True)
@@ -500,7 +500,6 @@ class Skill:
     system_prompt: str           # 含小屏输出契约（§4.1）
     tools: tuple[str, ...]       # 白名单，policy.check 的依据
     budget_ms: int               # 本 skill 的默认延迟预算
-    thinking: bool = False       # §7.1：默认关闭
 ```
 
 第一批：
@@ -623,7 +622,7 @@ class Skill:
 现有实测：一轮 13.2 秒中，ASR final 约占 1.5 秒，其余是 agent。
 HUD 的 S4（思考态）停留时长直接由 agent 首字延迟决定。
 
-目标分配（`ask` 路径）：
+以下是 M6 非思考模式的 `ask` 路径延迟目标。当前思考模式的首字时间取决于推理强度和模型响应。
 
 | 阶段 | 预算 | 依据 |
 |---|---|---|
@@ -701,8 +700,8 @@ HUD 出现 S5 工具态；**并实测 `stream=true` 与 `tool_calls` 能否并�
 | # | 问题 | 实测结果 | 落在哪 |
 |---|---|---|---|
 | 1 | `.env` 写的 `deepseek-v4-flash-0731` 能不能直接调？ | **不能，HTTP 400。** `0731` 是 checkpoint 名，不是调用串。`GET /models` 实际返回三个：`deepseek-v4-flash` / `deepseek-v4-pro` / `deepseek-v4-flash-vision-exp` | `DEFAULT_MODEL = "deepseek-v4-flash"`；§7 表里那一行是对的，**`.env` 是错的** |
-| 2 | `thinking:{"type":"disabled"}` 真的被接受吗？省多少？ | **接受。** 首 token 从 **5.75s 降到 2.94s**；更意外的是 `prompt_tokens` 从 94 降到 **15** —— 开着 thinking 时服务器会往前缀里注入约 79 个 token，这笔钱和这段延迟一直在偷偷付 | `THINKING_DISABLED`，每次请求都带 |
-| 3 | `reasoning_content` 长什么样、会不会混进正文？ | **是与 `content` 平级的独立字段，且确实出现在流式 delta 里**（实测抓到 114 字符）。它不会混进 `content`，但只要解析时"把 delta 里所有文本都当正文"就会泄漏 | `_consume()` 里只累加它的**长度**，不进正文、不进 sink；`TestReasoningNeverReachesTheScreen` 三条用例守着 |
+| 2 | `thinking:{"type":"disabled"}` 真的被接受吗？省多少？ | **接受。** 首 token 从 **5.75s 降到 2.94s**，`prompt_tokens` 从 94 降到 **15** | 后台任务使用 `THINKING_DISABLED`，主 Agent 见 §7.1 |
+| 3 | `reasoning_content` 长什么样、会不会混进正文？ | **是与 `content` 平级的独立字段，且出现在流式 delta 里**（实测抓到 114 字符） | `_consume()` 只在本轮工具续接时保留字段，`sink` 仅收到正文 |
 | 4 | `stream=true` 与 `tool_calls` 能不能并存？（§13 原第 1 条） | **能并存。** `finish_reason=tool_calls`，参数由 **13 个分片**拼出；带上工具定义只多花 0.17s。**但模型会先流一段散文再吐 tool_calls**，而且那段散文里带 markdown 反引号 | 分片按 `index` 归并；排版层强制剥 markdown 的兜底因此**不能去掉** |
 
 第 4 条是本节最重要的：它意味着 §10 的延迟预算成立，`daily` 这类带工具的 skill

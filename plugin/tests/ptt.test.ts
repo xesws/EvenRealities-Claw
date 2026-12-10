@@ -201,8 +201,9 @@ describe('接线：镜腿长按真的走到 PttController', () => {
     vi.resetModules();
     document.body.innerHTML = '<div id="app"></div><div id="screen"></div>';
     mock = installEvenHostMock({ screen: document.getElementById('screen') as HTMLElement });
-    // 宿主必须先在位：main.ts 一被 import 就跑 bootstrap()，那里等的就是它
-    await import('../src/main');
+    // 宿主必须在 bootstrap() 前就绪。
+    const { bootstrap } = await import('../src/main');
+    void bootstrap();
     await vi.waitFor(() => expect(pttBtn()).not.toBeNull());
   });
 

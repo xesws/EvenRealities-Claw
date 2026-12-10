@@ -8,7 +8,7 @@
 import { getTextWidth, measureTextWrap } from '@evenrealities/pretext';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installEvenHostMock, type EvenHostMock } from '../harness/mock';
-import type { FrameContainers } from '../src/types';
+import type { FrameContainers, NavigationFix } from '../src/types';
 
 type Glasses = import('../src/glasses').GlassesController;
 type Gesture = import('../src/glasses').InputGesture;
@@ -59,6 +59,61 @@ beforeEach(async () => {
 afterEach(() => {
   h.dispose();
   vi.useRealTimers();
+});
+
+describe('simulator location while stationary', () => {
+  const point = { latitude: 37.7955, longitude: -122.3937, accuracy: 8 };
+
+  it('keeps sending the current replay point until tracking stops', async () => {
+    vi.useFakeTimers();
+    h.mock.setLocationSource('replay');
+    h.mock.pushLocation(point);
+    const fixes: NavigationFix[] = [];
+    const stop = await h.glasses.watchNavigationLocation(fix => fixes.push(fix));
+    expect(stop).not.toBeNull();
+    try {
+      await vi.advanceTimersByTimeAsync(12000);
+      expect(fixes).toHaveLength(13);
+      expect(fixes.at(-1)).toMatchObject({ ...point, timestamp: fixes[0].timestamp + 12000 });
+    } finally {
+      await stop?.();
+    }
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(fixes).toHaveLength(13);
+  });
+
+  it('uses the time of each successful browser read even if the browser reuses its timestamp', async () => {
+    vi.useFakeTimers();
+    const fixes: NavigationFix[] = [];
+    const browserTimestamp = Date.now() - 12;
+    const getCurrentPosition = vi.fn((success: PositionCallback) => {
+      success({
+        coords: { ...point, heading: null, speed: null, altitude: null, altitudeAccuracy: null, toJSON: () => point },
+        timestamp: browserTimestamp,
+        toJSON: () => ({}),
+      });
+    });
+    vi.stubGlobal('navigator', { geolocation: { getCurrentPosition } });
+    try {
+      const stop = await h.glasses.watchNavigationLocation(fix => fixes.push(fix));
+      try {
+        expect(stop).not.toBeNull();
+        await vi.advanceTimersByTimeAsync(12000);
+        expect(getCurrentPosition).toHaveBeenCalledTimes(7);
+        expect(getCurrentPosition).toHaveBeenLastCalledWith(
+          expect.any(Function), expect.any(Function), expect.objectContaining({ maximumAge: 0 }),
+        );
+        expect(fixes.at(-1)).toMatchObject({ ...point, timestamp: Date.now() });
+        expect(fixes.at(-1)!.timestamp - fixes[0].timestamp).toBe(12000);
+      } finally {
+        await stop?.();
+      }
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(getCurrentPosition).toHaveBeenCalledTimes(7);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 // ------------------------------------------------------------------ 建页

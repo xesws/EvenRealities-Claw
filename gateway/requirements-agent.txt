@@ -1,3 +1,4 @@
 aiohttp>=3.9
 sqlcipher3==0.6.5
 ddgs
+PyYAML>=6,<7

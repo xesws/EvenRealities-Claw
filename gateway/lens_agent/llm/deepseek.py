@@ -6,12 +6,10 @@
 1. **`.env` 里的 `deepseek-v4-flash-0731` 调不通**。服务端 400 并列出可用 id：
    `deepseek-v4-pro` / `deepseek-v4-flash` / `deepseek-v4-flash-vision-exp`。
    `0731` 是 checkpoint 后缀，不是调用串。默认值因此是 `deepseek-v4-flash`。
-2. **必须显式关思考**。默认 `thinking` 开启且 effort=high：实测同一个问题
-   首字 5.75s（开）vs 2.94s（关），且 `prompt_tokens` 94 → 15
-   （开启时服务端注入约 79 token 的思考前缀）。对眼镜是纯延迟。
+2. 主 Agent 为每轮显式选择思考强度。后台记忆任务使用非思考模式生成结构化数据。
 3. **`reasoning_content` 与 `content` 同级，流式下也混在 delta 里**（实测 114 字）。
    它**绝不能上屏** —— 本实现只把 `delta.content` 喂给 `sink`，
-   `reasoning_content` 只累加长度用于诊断，正文一个字都不带。
+   `reasoning_content` 只在本轮工具续接时回传，正文和会话历史只保存可见回复。
 4. **`stream=true` 与 `tool_calls` 可以共存**（实测 `finish_reason=tool_calls`，
    13 个分片增量拼出完整 arguments）。工具在场对纯文本流的代价只有 0.17s。
    ⇒ 带工具的 skill 不必退化成"等工具跑完再一次性出文"。
@@ -28,14 +26,14 @@ import os
 
 import aiohttp
 
-from .base import DeltaSink, LLMReply, ToolCall
+from .base import DeltaSink, LLMReply, ReasoningEffort, ToolCall
 
 log = logging.getLogger(__name__)
 
 DEFAULT_BASE_URL = "https://api.deepseek.com"
 DEFAULT_MODEL = "deepseek-v4-flash"          # ← 不带日期后缀，实测
 
-#: 关思考。写成常量是为了让"它必须被发出去"这件事有一个可断言的名字。
+#: 后台任务明确选择非思考模式，避免依赖服务端默认设置。
 THINKING_DISABLED = {"type": "disabled"}
 
 
@@ -97,14 +95,17 @@ class DeepSeekProvider:
 
     async def complete(self, messages: list[dict], tools: list[dict], *,
                        sink: DeltaSink | None = None,
-                       timeout: float = 30.0, max_tokens: int | None = None) -> LLMReply:
+                       timeout: float = 30.0, max_tokens: int | None = None,
+                       reasoning_effort: ReasoningEffort | None = None) -> LLMReply:
         body: dict = {
             "model": self.model,
             "messages": messages,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "thinking": THINKING_DISABLED,   # ← 见模块头第 2 条，不可省
+            "thinking": THINKING_DISABLED if reasoning_effort is None else {"type": "enabled"},
         }
+        if reasoning_effort is not None:
+            body["reasoning_effort"] = reasoning_effort
         if tools:
             body["tools"] = tools
         if max_tokens is not None:
@@ -112,6 +113,7 @@ class DeepSeekProvider:
 
         reply = LLMReply()
         frags: dict[int, ToolCall] = {}      # index → 累积中的工具调用
+        keep_reasoning = reasoning_effort is not None and bool(tools)
         http = await self._session()
         async with http.post(f"{self.base_url}/chat/completions", json=body,
                              timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
@@ -134,20 +136,23 @@ class DeepSeekProvider:
                     reply.prompt_tokens = prompt if type(prompt) is int else None
                     reply.completion_tokens = completion if type(completion) is int else None
                 for choice in chunk.get("choices") or []:
-                    await self._consume(choice, reply, frags, sink)
+                    await self._consume(choice, reply, frags, sink, keep_reasoning)
 
         reply.tool_calls = [frags[i] for i in sorted(frags)]
+        if not reply.tool_calls:
+            reply.reasoning_content = ""
         return reply
 
     @staticmethod
     async def _consume(choice: dict, reply: LLMReply, frags: dict[int, ToolCall],
-                       sink: DeltaSink | None) -> None:
+                       sink: DeltaSink | None, keep_reasoning: bool) -> None:
         delta = choice.get("delta") or {}
 
-        # ★ 思维链**只数长度、不进正文、不进 sink**。这是 reasoning_content
-        #   泄漏到眼镜上的唯一防线（另有单测直接断言 sink 一个字都没收到）。
+        # The provider needs this field on the next tool round. Only content goes to the sink.
         if rc := delta.get("reasoning_content"):
             reply.reasoning_chars += len(rc)
+            if keep_reasoning:
+                reply.reasoning_content += rc
 
         if text := delta.get("content"):
             reply.text += text

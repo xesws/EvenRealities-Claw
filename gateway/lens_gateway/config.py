@@ -30,13 +30,46 @@ class OpenClawConfig:
 
 
 @dataclass
+class HermesConfig:
+    url: str = "http://127.0.0.1:8642"
+    api_key: str = ""                    # 可选；优先级低于 HERMES_API_KEY 环境变量
+    api_key_file: str = ""               # 推荐：从 0600 文件读共享密钥，不进 git
+    model: str = ""                      # 可选覆盖模型名；空则沿用 Hermes 默认模型
+    connect_timeout: float = 10.0
+    request_timeout: float = 180.0
+    max_history_turns: int = 12          # 内存保留最近 N 轮多轮对话上下文
+    auto_deny_approvals: bool = True     # 眼镜端无审批弹窗，默认自动拒批防挂起
+    show_tool_preview: bool = False      # 默认不在眼镜正文铺原始命令/参数，只保留用户问题
+    agent_label: str = "赫"              # 状态条徽记（小赫 / Hermes）
+    agent_name: str = "小赫"             # S3 确认帧与对端名
+
+    def __post_init__(self) -> None:
+        if self.connect_timeout <= 0 or self.request_timeout <= 0:
+            raise ValueError("hermes.connect_timeout / request_timeout 必须为正数")
+        if self.max_history_turns < 0:
+            raise ValueError(f"hermes.max_history_turns 不能为负：{self.max_history_turns}")
+
+    def read_api_key(self) -> str:
+        env_key = os.environ.get("HERMES_API_KEY", "").strip()
+        if env_key:
+            return env_key
+        if self.api_key_file:
+            p = Path(self.api_key_file).expanduser()
+            if p.exists():
+                key = p.read_text().strip()
+                if key:
+                    return key
+        return self.api_key.strip()
+
+
+@dataclass
 class AgentConfig:
     """选哪个 agent，以及自研 agent 的连接参数。
 
     默认 `openclaw`：P0 的验收标准是**行为零变化**，所以默认值必须保持现状。
     """
 
-    provider: str = "openclaw"                 # openclaw | lens
+    provider: str = "openclaw"                 # openclaw | lens | hermes
     url: str = "ws://127.0.0.1:18790"          # provider=lens 时的 Lens Agent Protocol 端点
     connect_timeout: float = 10.0
     #: 单轮延迟预算的**上限**，超时即降级收尾。
@@ -64,14 +97,15 @@ class AgentConfig:
         return default.read_text().strip() if default.is_file() else ""
 
     def __post_init__(self) -> None:
-        if self.provider not in ("openclaw", "lens"):
-            raise ValueError(f'agent.provider 只能是 "openclaw" 或 "lens"：{self.provider!r}')
+        if self.provider not in ("openclaw", "lens", "hermes"):
+            raise ValueError(f'agent.provider 只能是 "openclaw"、"lens" 或 "hermes"：{self.provider!r}')
         if self.budget_ms <= 0:
             raise ValueError(f"agent.budget_ms 必须为正：{self.budget_ms}")
 
 
 @dataclass
 class AsrConfig:
+    backend: str = "whisper"       # whisper | nemotron
     # 本机（4×Neoverse-N1）实测：tiny partial≈670ms；base final RTF≈0.35；small RTF≈1.0 过慢
     partial_model: str = "tiny"    # 聆听态 partial（速度优先，仅供显示）
     final_model: str = "base"      # 松手 final（路由与发送只认它）
@@ -79,6 +113,10 @@ class AsrConfig:
     compute_type: str = "int8"
     cpu_threads: int = 4
     hotwords: str = "工部、格物、都察、Hermes、OpenClaw、小龙虾、眼镜、链路、网关。"
+    # Nemotron 3.5 MLX 真流式后端（Apple Silicon GPU，80/320/560/1120ms 增量块）
+    nemotron_model: str = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
+    nemotron_language: str = "auto"   # auto | en-US | zh-CN | ...
+    nemotron_delay_ms: int = 320
     partial_interval_ms: int = 700
     partial_tail_seconds: float = 12.0  # partial 只解码最近 N 秒，控制 CPU
     max_utterance_seconds: float = 25.0
@@ -95,6 +133,10 @@ class AsrConfig:
     mic_gap_seconds: float = 0.8
 
     def __post_init__(self) -> None:
+        if self.backend not in ("whisper", "nemotron"):
+            raise ValueError(f'asr.backend 只能是 "whisper" 或 "nemotron"：{self.backend!r}')
+        if self.nemotron_delay_ms not in (80, 320, 560, 1120):
+            raise ValueError(f"asr.nemotron_delay_ms 只能是 80/320/560/1120：{self.nemotron_delay_ms!r}")
         # 配置来自用户手写的 JSON，类型错误比越界更常见（写成 "2.5" 而不是 2.5）。
         # 不先转类型的话，下面的比较会抛 TypeError，网关带着一句
         # "'<=' not supported between instances of 'str' and 'int'" 起不来 ——
@@ -174,20 +216,31 @@ class Config:
     #: 直连时它是攻击者可随意伪造的请求头，开着等于让配对节流的按来源那一层形同虚设。
     trust_forwarded_for: bool = False
     openclaw: OpenClawConfig = field(default_factory=OpenClawConfig)
+    hermes: HermesConfig = field(default_factory=HermesConfig)
     agent: AgentConfig = field(default_factory=AgentConfig)
     asr: AsrConfig = field(default_factory=AsrConfig)
     composer: ComposerConfig = field(default_factory=ComposerConfig)
+    simulator_port: int = 0  # Optional localhost-only browser simulator.
+    simulator_origin: str = ""  # Owner-only HTTPS entry through Tailscale Serve.
+    simulator_user: str = ""
+    navigation_preview: bool = False
 
     @property
     def agent_label(self) -> str:
         """状态条徽记：跟着当前 provider 走，而不是恒定读 openclaw 那一份。"""
-        return (self.agent.agent_label if self.agent.provider == "lens"
-                else self.openclaw.agent_label)
+        if self.agent.provider == "lens":
+            return self.agent.agent_label
+        if self.agent.provider == "hermes":
+            return self.hermes.agent_label
+        return self.openclaw.agent_label
 
     @property
     def agent_name(self) -> str:
-        return (self.agent.agent_name if self.agent.provider == "lens"
-                else self.openclaw.agent_name)
+        if self.agent.provider == "lens":
+            return self.agent.agent_name
+        if self.agent.provider == "hermes":
+            return self.hermes.agent_name
+        return self.openclaw.agent_name
 
     @staticmethod
     def load(path: Path | None = None) -> "Config":
@@ -195,11 +248,13 @@ class Config:
         cfg = Config()
         if path.exists():
             raw = json.loads(path.read_text())
-            for key in ("host", "port", "plugin_dist", "trust_forwarded_for"):
+            for key in ("host", "port", "simulator_port", "plugin_dist", "trust_forwarded_for",
+                        "simulator_origin", "simulator_user", "navigation_preview"):
                 if key in raw:
                     setattr(cfg, key, raw[key])
-            for key, cls in (("openclaw", OpenClawConfig), ("agent", AgentConfig),
-                             ("asr", AsrConfig), ("composer", ComposerConfig)):
+            for key, cls in (("openclaw", OpenClawConfig), ("hermes", HermesConfig),
+                             ("agent", AgentConfig), ("asr", AsrConfig),
+                             ("composer", ComposerConfig)):
                 if key not in raw:
                     continue
                 known = cls().__dict__

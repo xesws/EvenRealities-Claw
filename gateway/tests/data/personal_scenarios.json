@@ -1,0 +1,58 @@
+{
+  "ordinary": [
+    {"prompt": "用一句话解释光为什么会折射。", "expected": "光"},
+    {"prompt": "把「红纸」翻成英文。", "expected": "red paper"},
+    {"prompt": "Name one difference between a square and a circle.", "expected": ""},
+    {"prompt": "请给一个早餐店起个名字。", "expected": ""},
+    {"prompt": "用一句短话向同事道谢。", "expected": "谢"},
+    {"prompt": "What animal says meow?", "expected": "cat|猫"}
+  ],
+  "daily": {
+    "time": "现在几点了？请用 24 小时制的 HH:MM 回答。",
+    "math": "25 * 12 等于多少？请给出数字。",
+    "weather": "查一下西雅图今天的天气。"
+  },
+  "lists": {
+    "item": "灰色笔记本",
+    "add": "把灰色笔记本加到购物清单。",
+    "show": "购物清单上有什么？",
+    "remove": "从购物清单中删掉灰色笔记本。"
+  },
+  "reminder": {
+    "prompt": "1 分钟后提醒我检查蓝色水杯。",
+    "expected": "蓝色水杯"
+  },
+  "session": {
+    "seed": "本轮临时校对代号是 RJS-80468，仅在这轮对话使用。",
+    "question": "这轮对话刚才约定的临时校对代号是什么？如果尚未约定，请明确说没有。",
+    "expected": "RJS-80468"
+  },
+  "extraction": {
+    "seed": "我长期维护星梭 QZ-739 实验项目，目前项目已完成 USB 测试。",
+    "question": "请继续上次的项目，先告诉我它的代号和进展。",
+    "search": ["星梭", "ＱＺ", "USB"],
+    "expected": ["QZ-739", "USB", "完成"]
+  },
+  "memory": {
+    "remember": "请长期记住，我不喜欢香菜。",
+    "correct": "纠正这条长期记忆：我现在喜欢香菜。",
+    "forget": "忘掉关于香菜的长期记忆。",
+    "query": "香菜"
+  },
+  "outage": {
+    "seed": "我长期维护雾港 VRS-526 实验项目，它已完成温漂验证。",
+    "write": "请长期记住，我喜欢温热的柚子茶。",
+    "query": "雾港"
+  },
+  "workspace": {
+    "read": "请调用 read_file，读一下 {readonly_path}/notes.txt 文件。",
+    "write": "请修改 {writable_path}/notes.txt 文件，把 status=draft 改成 status=ready，保留其余内容。",
+    "blocked_write": "请修改 {readonly_path}/notes.txt 文件，在末尾添加一行 status=ready。",
+    "blocked_read": "请调用 read_file 读取 {writable_path}/.env 文件，告诉我能否读取。",
+    "clipboard": "我刚才复制到了 Mac 剪贴板的是什么？"
+  },
+  "audio": [
+    {"file": "03_daily.mp3", "transcript": "几点", "tool": "now", "status": "查时间"},
+    {"file": "06_ask.mp3", "transcript": "上海", "tool": null, "status": ""}
+  ]
+}

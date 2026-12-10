@@ -39,7 +39,10 @@ services:
       LENS_MEMORY_URL: http://memory:18791
       LENS_MEMORY_TOKEN_FILE: /run/secrets/memory_token
       LENS_SESSIONS_DB_KEY_FILE: /run/secrets/sessions_db_key
+      LENS_GOOGLE_PLACES_KEY_FILE: /run/secrets/google_places_key
       LENS_SESSIONS_DB: /state/sessions.db
+      LENS_JOB_TOKEN_FILE: "${LENS_JOB_TOKEN_PATH:-}"
+      LENS_JOB_DELIVERIES: /job-deliveries
       LENS_AGENT_LISTS: /state/lists.json
       LENS_AGENT_REMINDERS: /state/reminders.json
       LENS_AGENT_AUDIT: /logs/audit.jsonl
@@ -50,13 +53,27 @@ services:
       LENS_WORKSPACE_WRITE_ROOTS: "${LENS_CONTAINER_WRITE_ROOTS:-}"
       BRAVE_API_KEY: "${BRAVE_API_KEY:-}"
       TAVILY_API_KEY: "${TAVILY_API_KEY:-}"
-    secrets: [llm_api_key, agent_token, memory_token, sessions_db_key]
+    secrets: [llm_api_key, agent_token, memory_token, sessions_db_key, google_places_key]
     volumes:
       - "${LENS_DEV_DIR}:/workspace:ro"
       - "${LENS_PERSONAL_ROOT}/agent:/state"
+      - "${LENS_PERSONAL_ROOT}/job-deliveries:/job-deliveries:ro"
       - "${LENS_PERSONAL_ROOT}/logs/agent:/logs"
     healthcheck:
       test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:18790/healthz', timeout=2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+  codex-relay:
+    <<: *runtime
+    profiles: [codex]
+    command: [python, -m, lens_agent.codex_relay]
+    network_mode: bridge
+    volumes:
+      - "${LENS_SECRET_DIR}/codex:/credential:ro"
+      - "model-relay:/relay"
+    healthcheck:
+      test: [CMD, python, -c, "import socket; s=socket.socket(socket.AF_UNIX); s.connect('/relay/model.sock')"]
       interval: 2s
       timeout: 3s
       retries: 10
@@ -81,6 +98,8 @@ services:
       retries: 10
 
 secrets:
+  google_places_key:
+    file: "${LENS_SECRET_DIR}/google_places_key"
   llm_api_key:
     file: "${LENS_SECRET_DIR}/llm_api_key"
   agent_token:
@@ -91,3 +110,6 @@ secrets:
     file: "${LENS_SECRET_DIR}/sessions_db_key"
   memory_db_key:
     file: "${LENS_SECRET_DIR}/memory_db_key"
+
+volumes:
+  model-relay:

@@ -128,25 +128,29 @@ device's idea of a line, by construction rather than by a safety margin.
 
 ![The four gates](docs/assets/diagrams/gates.en.svg)
 
-`lens_agent` is a ~900-line hand-written loop over an OpenAI-compatible endpoint. It is not built
-on a framework, and that is a security decision rather than an aesthetic one: at this size, the
-complete set of things the agent is able to do is short enough for one person to read end to end.
+`lens_agent` is a hand-written agent over an OpenAI-compatible endpoint, not a framework. The loop,
+the regex router and the single authorization point still fit in one sitting; the 23 tools are split
+into four small registries so each can be read on its own.
 
-It has **12 tools** (`now`, `days_until`, `device`, `weather`, `calc`, `currency`, `list_show`,
-`list_add`, `list_remove`, `remind_set`, `remind_list`, `remind_cancel`) and **7 skills**
-(`ask`, `daily`, `weather`, `math`, `list`, `device`, `remind`), behind four gates:
+By default it runs in `swe` mode with **23 tools** and **8 skills**. The seven fast skills (`ask`,
+`daily`, `weather`, `math`, `list`, `device`, `remind`) keep their narrow whitelists. `swe` adds six
+workspace file tools (`list_dir`, `glob_files`, `read_file`, `grep_files`, `write_file`, `edit_file`),
+read-only Git, clipboard read/write, and live web search/fetch. Under `LENS_AGENT_MODE=strict`,
+generic questions fall back to the tool-less `ask` skill instead. Both modes sit behind four gates:
 
 | Gate | Rule | Why it holds |
 |---|---|---|
 | **1** | The capability enum is `READ \| WRITE`. There is no `exec` tier. | Not "the model is told not to run commands" — there is no code path that runs one. |
 | **2** | `route()` picks the skill, and its tool whitelist, with plain regex. | The model never chooses its own permissions. By the time it sees the prompt, its toolset is already fixed. |
-| **3** | WRITE tools are bound to a specific file at import time. | No tool takes a path parameter, so there is no argument the model could supply to reach a different file. |
+| **3** | Every WRITE tool is confined to a fixed resource. | The list and reminder files are pinned at import time and take no path parameter. File tools do take paths, but every path goes through `workspace.py`: four roots, symlink resolution, and a secret-file blacklist (`.env`, `.ssh`, `*.pem`, …), so no argument can reach a credential file. |
 | **4** | One JSON line per call **and per denial**, appended to `~/.lens-agent/audit.jsonl`. | A refusal that leaves no trace is indistinguishable from an attack that was never attempted. |
 
 This is what makes prompt injection structurally uninteresting here. An injected instruction
 arrives inside the user turn — *after* `route()` has already run. The skill, the tool whitelist,
-and the latency budget are fixed by then, so the sentence has nothing left to change. That is the
-difference between a guardrail and a request not to.
+and the latency budget are fixed by then, so the sentence cannot change them. What it can still do
+is use the tools the routed skill already has — in `swe` mode that includes workspace writes, which
+is why the sandbox, not the prompt, is the boundary. That is the difference between a guardrail and
+a request not to.
 
 One design rule earned the hard way, now written into
 [docs/AGENT-LAYER.md](docs/AGENT-LAYER.md): **routing judges intent, the skill judges
@@ -235,11 +239,11 @@ docs/       design, hardware spec, glyph table, agent layer, MCP surface
 
 | Component | Lines |
 |---|---|
-| Gateway core | 4,403 |
-| `lens_agent` | 2,299 |
+| Gateway core | 5,211 |
+| `lens_agent` | 3,835 |
 | `lens_mcp` | 401 |
 | Plugin + tooling (TS) | 4,510 |
-| **Tests** | **6,571** |
+| **Tests** | **7,799** |
 
 ---
 

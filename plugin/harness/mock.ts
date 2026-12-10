@@ -26,6 +26,8 @@
  */
 import { getAdvW, getTextWidth, measureTextWrap } from '@evenrealities/pretext';
 import { CANVAS, LINE_HEIGHT } from '../src/hud';
+import type { NavigationFix } from '../src/types';
+import { isG2Png } from '../src/g2-image';
 
 // ---------------------------------------------------------------- 常量与出处
 
@@ -104,6 +106,8 @@ interface TextContainerDef {
   textColor?: number;
 }
 
+type ImageContainerDef = Pick<TextContainerDef, 'containerID' | 'containerName' | 'xPosition' | 'yPosition' | 'width' | 'height'>;
+
 /** 可注入的故障。`null` = 按真实校验结果，不注入。 */
 export interface MockFaults {
   /** 强制 createStartUpPageContainer 的返回码 */
@@ -130,6 +134,8 @@ export interface MockStats {
 }
 
 export interface EvenHostMock {
+  setLocationSource(source: 'browser' | 'replay'): void;
+  pushLocation(point: Omit<NavigationFix, 'timestamp'>): void;
   /** 5 种手势 × 4 种来源。tap/unknown 会**故意省略** protobuf 零值字段。 */
   simulateGesture(kind: GestureKind, source?: GestureSource): void;
   /** 前台交互层关闭（页面仍挂载）——插件绝不能借此断开 WS */
@@ -306,6 +312,12 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
   const log = (line: string) => opts.onLog?.(line);
   const containers = new Map<number, { el: HTMLElement; def: TextContainerDef; lines: string[] }>();
   const nameToId = new Map<string, number>();
+  const images = new Map<number, HTMLImageElement>();
+  let gpsSource: 'browser' | 'replay' = 'browser';
+  let gpsPoint: Omit<NavigationFix, 'timestamp'> | null = null;
+  let gpsWatching = false;
+  let gpsTimer: number | undefined;
+  let gpsGeneration = 0;
 
   const faults: MockFaults = {
     createResult: null,
@@ -337,6 +349,65 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
       return;
     }
     w._listenEvenAppMessage({ type: 'listen_even_app_data', method, data });
+  }
+
+  function gpsFix(position: GeolocationPosition): NavigationFix {
+    const { latitude, longitude, accuracy, heading, speed } = position.coords;
+    // Each uncached browser read is a new simulator observation. Chrome emulation can reuse its position timestamp.
+    return { latitude, longitude, accuracy, heading: heading ?? undefined, speed: speed ?? undefined,
+      timestamp: Date.now() };
+  }
+
+  function stopGps(): boolean {
+    gpsWatching = false;
+    gpsGeneration++;
+    window.clearTimeout(gpsTimer);
+    gpsTimer = undefined;
+    return true;
+  }
+
+  function pushReplayFix(): void {
+    if (gpsPoint) pushToSdk('appLocationChanged', { ...gpsPoint, timestamp: Date.now() });
+  }
+
+  async function startGps(): Promise<boolean> {
+    stopGps();
+    const generation = gpsGeneration;
+    if (gpsSource === 'replay') {
+      gpsWatching = true;
+      const sample = () => {
+        pushReplayFix();
+        gpsTimer = window.setTimeout(sample, 1000);
+      };
+      sample();
+      return true;
+    }
+    const geo = navigator.geolocation;
+    if (!geo) return false;
+    gpsWatching = true;
+    // A browser watch can emit only once while stationary. Request fresh fixes even when position stays put.
+    const readFix = () => new Promise<boolean>(resolve => {
+      geo.getCurrentPosition(position => {
+        if (generation !== gpsGeneration) return resolve(false);
+        pushToSdk('appLocationChanged', gpsFix(position));
+        resolve(true);
+      }, error => {
+        if (generation === gpsGeneration) {
+          log(`GPS: ${error.message}`);
+          if (error.code === error.PERMISSION_DENIED) stopGps();
+        }
+        resolve(false);
+      }, { enableHighAccuracy: true, timeout: 4000, maximumAge: 0 });
+    });
+    const poll = async () => {
+      await readFix();
+      if (generation === gpsGeneration) gpsTimer = window.setTimeout(poll, 2000);
+    };
+    const started = await readFix();
+    if (generation !== gpsGeneration) return false;
+    if (started) gpsTimer = window.setTimeout(poll, 2000);
+    else stopGps();
+    return started;
   }
 
   function pushHubEvent(type: string, jsonData: Record<string, unknown>): void {
@@ -420,10 +491,11 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
     });
   }
 
-  function buildScreen(textObject: TextContainerDef[]): void {
+  function buildScreen(textObject: TextContainerDef[], imageObject: ImageContainerDef[]): void {
     opts.screen.innerHTML = '';
     containers.clear();
     nameToId.clear();
+    images.clear();
     for (const def of textObject) {
       const el = document.createElement('div');
       el.style.cssText =
@@ -439,6 +511,19 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
       if (def.containerName) nameToId.set(def.containerName, id);
       opts.screen.appendChild(el);
       paint(entry);
+    }
+    for (const def of imageObject) {
+      const image = document.createElement('img');
+      image.dataset.evenNavMap = '';
+      image.alt = 'Glasses navigation map';
+      image.hidden = true;
+      image.width = def.width ?? 0;
+      image.height = def.height ?? 0;
+      image.style.cssText = `position:absolute;left:${def.xPosition ?? 0}px;top:${def.yPosition ?? 0}px;` +
+        'filter:sepia(1) hue-rotate(73deg) saturate(2);mix-blend-mode:screen;';
+      if (def.containerName) nameToId.set(def.containerName, def.containerID ?? 0);
+      images.set(def.containerID ?? 0, image);
+      opts.screen.appendChild(image);
     }
   }
 
@@ -457,6 +542,7 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
         overlay.remove();
         opts.screen.innerHTML = '';
         containers.clear();
+        images.clear();
         pageCreated = false;
         log('user confirmed exit -> pushing SYSTEM_EXIT_EVENT');
         pushHubEvent('sysEvent', { eventType: EVT.SYSTEM_EXIT });
@@ -474,26 +560,26 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
    * 这些约束写在官方文档里、由宿主/固件执行，所以夹具必须自己兜住，否则本地永远发现不了。
    * 返回 null 表示通过，否则返回该返回给插件的错误码。
    */
-  function validatePage(textObject: TextContainerDef[], totalNum: number): CreateResult | null {
+  function validatePage(textObject: TextContainerDef[], imageObject: ImageContainerDef[], totalNum: number): CreateResult | null {
     const fail = (code: CreateResult, why: string): CreateResult => {
       log(`page validation failed (returned ${code}): ${why}`);
       return code;
     };
     if (totalNum < 1 || totalNum > TOTAL_MAX) return fail(1, `containerTotalNum=${totalNum} 不在 1~${TOTAL_MAX}`);
     if (textObject.length > TEXT_MAX) return fail(1, `文本容器 ${textObject.length} 个 > ${TEXT_MAX}`);
-    if (textObject.length !== totalNum) {
-      return fail(1, `containerTotalNum=${totalNum} 与实际 ${textObject.length} 个容器不符`);
+    if (textObject.length + imageObject.length !== totalNum) {
+      return fail(1, `containerTotalNum=${totalNum} 与实际 ${textObject.length + imageObject.length} 个容器不符`);
     }
     const capture = textObject.filter((d) => d.isEventCapture === 1).length;
     if (capture !== 1) return fail(1, `isEventCapture=1 的容器有 ${capture} 个，必须恰好 1 个`);
     const ids = new Set<number>();
-    for (const d of textObject) {
+    for (const d of [...textObject, ...imageObject]) {
       const name = d.containerName ?? '';
       if (name.length > NAME_MAX) return fail(1, `containerName "${name}" 超过 ${NAME_MAX} 字符`);
       const id = d.containerID ?? 0;
       if (ids.has(id)) return fail(1, `containerID ${id} 重复`);
       ids.add(id);
-      const bytes = utf8.encode(d.content ?? '').length;
+      const bytes = utf8.encode('content' in d ? (d as TextContainerDef).content ?? '' : '').length;
       if (bytes > CONTENT_BYTES_LIMIT) {
         return fail(2, `${name} 内容 ${bytes} 字节 > ${CONTENT_BYTES_LIMIT}`);
       }
@@ -612,7 +698,8 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
       case 'createStartUpPageContainer': {
         stats.createCalls += 1;
         const textObject = (data.textObject as TextContainerDef[] | undefined) ?? [];
-        const total = Number(data.containerTotalNum ?? textObject.length);
+        const imageObject = (data.imageObject as ImageContainerDef[] | undefined) ?? [];
+        const total = Number(data.containerTotalNum ?? (textObject.length + imageObject.length));
         if (faults.createResult !== null) {
           log(`fault injection: createStartUpPageContainer -> ${faults.createResult}`);
           return faults.createResult;
@@ -622,9 +709,9 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
           log('createStartUpPageContainer called twice -> 1 (invalid). Real hardware fails the same way; use rebuild.');
           return 1;
         }
-        const bad = validatePage(textObject, total);
+        const bad = validatePage(textObject, imageObject, total);
         if (bad !== null) return bad;
-        buildScreen(textObject);
+        buildScreen(textObject, imageObject);
         pageCreated = true;
         log(`createStartUpPageContainer: ${textObject.length} text containers -> 0 (success)`);
         return 0;
@@ -632,7 +719,8 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
       case 'rebuildPageContainer': {
         stats.rebuildCalls += 1;
         const textObject = (data.textObject as TextContainerDef[] | undefined) ?? [];
-        const total = Number(data.containerTotalNum ?? textObject.length);
+        const imageObject = (data.imageObject as ImageContainerDef[] | undefined) ?? [];
+        const total = Number(data.containerTotalNum ?? (textObject.length + imageObject.length));
         if (faults.rebuildOk !== null) {
           log(`fault injection: rebuildPageContainer -> ${String(faults.rebuildOk)}`);
           return faults.rebuildOk;
@@ -641,10 +729,32 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
           log('rebuildPageContainer called before createStartUpPageContainer -> false');
           return false;
         }
-        if (validatePage(textObject, total) !== null) return false;
-        buildScreen(textObject);
-        log(`rebuildPageContainer: ${textObject.length} text containers -> true`);
+        if (validatePage(textObject, imageObject, total) !== null) return false;
+        buildScreen(textObject, imageObject);
+        log(`rebuildPageContainer: ${textObject.length} text, ${imageObject.length} image -> true`);
         return true;
+      }
+      case 'updateImageRawData': {
+        const id = Number(data.containerID ?? nameToId.get(String(data.containerName ?? '')));
+        const image = images.get(id);
+        if (!image) return 3;
+        const bytes = data.imageData;
+        let encoded = typeof bytes === 'string' ? bytes.replace(/^data:image\/png;base64,/, '') : '';
+        if (Array.isArray(bytes) && bytes.length <= 256 * 1024) {
+          const chunks: string[] = [];
+          for (let offset = 0; offset < bytes.length; offset += 8192) {
+            chunks.push(String.fromCharCode(...bytes.slice(offset, offset + 8192)));
+          }
+          encoded = btoa(chunks.join(''));
+        }
+        if (!encoded.startsWith('iVBORw0KGgo')) return 1;
+        if (id === nameToId.get('navMap')) {
+          const png = Uint8Array.from(atob(encoded), char => char.charCodeAt(0));
+          if (!isG2Png(png, image.width, image.height)) return 1;
+        }
+        image.src = `data:image/png;base64,${encoded}`;
+        image.hidden = false;
+        return 0;
       }
       case 'textContainerUpgrade': {
         stats.upgradeCalls += 1;
@@ -683,6 +793,7 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
         const exitMode = Number(data.exitMode ?? 0);
         log(`shutDownPageContainer(exitMode=${exitMode})`);
         stopMic();
+        stopGps();
         showExitOverlay(exitMode);
         return true;
       }
@@ -693,6 +804,21 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
         return window.localStorage.getItem(STORAGE_PREFIX + String(data.key)) ?? '';
       case 'getUserInfo':
         return { uid: 1, name: 'Harness 用户', avatar: '', country: 'CN' };
+      case 'getAppLocation': {
+        if (gpsSource === 'replay') return gpsPoint ? { ...gpsPoint, timestamp: Date.now() } : null;
+        const geo = navigator.geolocation;
+        if (!geo) return null;
+        return new Promise(resolve => geo.getCurrentPosition(
+          fix => resolve({ latitude: fix.coords.latitude, longitude: fix.coords.longitude,
+                           accuracy: fix.coords.accuracy, timestamp: fix.timestamp }),
+          () => resolve(null),
+          { enableHighAccuracy: false, timeout: 2500, maximumAge: 0 },
+        ));
+      }
+      case 'startAppLocationUpdates':
+        return startGps();
+      case 'stopAppLocationUpdates':
+        return stopGps();
       case 'getGlassesInfo':
         // bridge.getDeviceInfo() 走的就是这个方法（实测），返回 DeviceInfo 的 JSON 形状
         return { model: 'g2', sn: 'MOCK-G2-0001', status: { ...deviceStatus } };
@@ -760,6 +886,17 @@ export function installEvenHostMock(opts: MockOptions): EvenHostMock {
   log('host mock installed (flutter_inappwebview.callHandler ready; glyphs and wrapping via official pretext)');
 
   return {
+    setLocationSource(source) {
+      if (gpsSource === source) return;
+      gpsSource = source;
+      if (gpsWatching) void startGps();
+    },
+    pushLocation(point) {
+      gpsPoint = point;
+      if (gpsSource === 'replay' && gpsWatching) {
+        pushReplayFix();
+      }
+    },
     simulateGesture(kind: GestureKind, source: GestureSource = 'glassesR') {
       const code = GESTURE_EVENT[kind];
       log(`sysEvent: ${kind} / ${source} (eventType=${code === 0 ? 'omitted' : code})`);

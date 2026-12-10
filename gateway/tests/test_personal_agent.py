@@ -18,7 +18,7 @@ from lens_agent.server import LensAgentServer
 from lens_agent.sessions import Sessions
 from lens_agent.skills import route
 from lens_agent.workspace import resolve_path
-from lens_memory.__main__ import build_app
+from lens_memory.__main__ import build_app, maintain
 from lens_memory.store import MemoryStore
 
 KEY = "ab" * 32
@@ -34,7 +34,7 @@ class FakeModel:
     async def close(self) -> None:
         pass
 
-    async def complete(self, messages, tools, *, sink=None, timeout=30):
+    async def complete(self, messages, tools, *, sink=None, timeout=30, reasoning_effort=None):
         self.calls.append((messages, tools))
         if messages[0]["content"].startswith("Extract durable"):
             turns = json.loads(messages[-1]["content"])
@@ -77,7 +77,7 @@ async def test_authenticated_session_restarts_and_uses_new_active_conversation(t
             async with client.ws_connect("/", headers=AUTH) as ws:
                 assert (await rpc(ws, "connect"))["sessions"]
                 assert (await turn(ws, question))["saved"]
-                assert llm.calls[-1][1] == []
+                assert [s["function"]["name"] for s in llm.calls[-1][1]] == ["dispatch"]
                 if question == "hello again":
                     assert any(m["content"] == "我的项目叫测试屋" for m in llm.calls[-1][0])
                     match = await rpc(ws, "session.search", text="测试")
@@ -91,6 +91,44 @@ async def test_authenticated_session_restarts_and_uses_new_active_conversation(t
         conn.execute("SELECT * FROM conversations").fetchall()
     with pytest.raises(dbapi2.DatabaseError):
         Sessions(db, "ba" * 32)
+
+
+async def test_phone_sessions_are_device_scoped_and_restore_history(tmp_path):
+    db = tmp_path / "sessions.db"
+    legacy = Sessions(db, KEY)
+    lens = "lens:device"
+    first = await legacy.run(legacy.open, lens)
+    foreign = await legacy.run(legacy.open, "lens:other")
+    await legacy.run(legacy.record, first, "earlier", "第一段会话", "已有回复", "complete", False)
+    await legacy.run(legacy.conn.execute, "DROP TABLE device_conversations")
+    await legacy.close()
+
+    server = LensAgentServer(FakeModel(), Audit(tmp_path / "audit"), token="local-test", sessions=Sessions(db, KEY))
+    async with TestClient(TestServer(server.build_app())) as client:
+        async with client.ws_connect("/", headers=AUTH) as ws:
+            assert (await rpc(ws, "connect"))["deviceSessions"]
+            async def phone(action, **fields):
+                return await rpc(ws, "session.device", sessionKey=lens, action=action, **fields)
+
+            listed = await phone("list")
+            assert listed["active"]["id"] == first and listed["sessions"] == []
+            new = await phone("new")
+            second = new["active"]["id"]
+            assert second != first and [x["id"] for x in new["sessions"]] == [first]
+            assert await turn(ws, "在新的会话里继续。")
+
+            for action, cid in (("resume", foreign), ("end", first)):
+                await ws.send_json({"type": "req", "id": action, "method": "session.device",
+                                    "params": {"sessionKey": lens, "action": action, "id": cid}})
+                reply = await ws.receive_json(timeout=2)
+                assert not reply["ok"] and reply["error"]["code"] == "session_unavailable"
+            assert (await phone("list"))["active"]["id"] == second
+
+            ended = await phone("end", id=second)
+            assert ended["active"] is None and next(x for x in ended["sessions"] if x["id"] == second)["archived"] == 1
+            resumed = await phone("resume", id=first)
+            assert resumed["active"]["id"] == first and resumed["progress"]["turn"] == 1
+            assert (await rpc(ws, "session.show", id=second))["turns"][0]["question"] == "在新的会话里继续。"
 
 
 async def test_memory_outbox_replays_after_service_recovers(tmp_path):
@@ -160,9 +198,9 @@ async def test_recall_timeout_allows_answer_and_ordinary_turn_skips_rpc(tmp_path
     assert memory.attempts == 0
     assert await loop.run(ChatRequest("cli", "继续上次的方案"), emit) == "好的"
     assert memory.attempts == 1
-    assert all(tools == [] for _, tools in llm.calls)
+    assert all([s["function"]["name"] for s in schemas] == ["dispatch"] for _, schemas in llm.calls)
     assert "list_add" in route("记一下买牛奶", mode="personal").tools
-    assert route("看看 git status", mode="personal").tools == ("git_info",)
+    assert route("看看 git status", mode="personal").tools == route("你好", mode="personal").tools
 
 
 def test_readable_workspace_with_only_explicit_writable_project(tmp_path, monkeypatch):
@@ -178,3 +216,27 @@ def test_readable_workspace_with_only_explicit_writable_project(tmp_path, monkey
         resolve_path("~/dev/outside.txt", for_write=True)
     with pytest.raises(PermissionError):
         resolve_path("~/dev/.lens-personal/gateway")
+
+
+async def test_scheduled_refinement_excludes_credentials_and_keeps_provenance(tmp_path):
+    store = MemoryStore(tmp_path / "memory.db", KEY)
+    llm = FakeModel()
+    await store.run(store.ingest, [
+        {"id": "food-turn", "conversation": "fixture", "text": "我不喜欢香菜"},
+        {"id": "private-turn", "conversation": "fixture", "text": "password: fake-secret-fixture"},
+    ])
+    task = asyncio.create_task(maintain(store, llm, interval=0.01, review_interval=0.02))
+    try:
+        async with asyncio.timeout(2):
+            while True:
+                rows = await store.run(store.recall, "香菜")
+                if rows and rows[0]["text"] == "不喜欢香菜":
+                    break
+                await asyncio.sleep(0.01)
+        assert rows[0]["source"] == "food-turn"
+        assert all("fake-secret-fixture" not in messages[-1]["content"] for messages, _ in llm.calls)
+        assert await store.run(store.batch) == []
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await store.close()

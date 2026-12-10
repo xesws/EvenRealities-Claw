@@ -10,9 +10,16 @@ import {
   PLUGIN_VERSION,
   type FrameMessage,
   type GlassesTelemetry,
+  type NearbyPlace,
   type ServerMessage,
+  type JobActions,
+  type JobResult,
+  type SessionAction,
+  type SessionPage,
+  type SessionResult,
 } from './types';
 import { t } from './strings';
+import type { NavigationChoices, NavigationFix, NavigationMap, NavigationRequest, NavigationState } from './types';
 
 export type ConnState =
   | 'idle'
@@ -34,6 +41,15 @@ export interface LensClientEvents {
   onConnectionLost?: () => void;
   /** busy / internal 等服务器错误 */
   onServerError?: (code: string, message?: string) => void;
+  onPlaces?: (items: NearbyPlace[]) => void;
+  onJobs?: (available: boolean) => void;
+  onSessionControls?: (available: boolean) => void;
+  onNavigationAvailable?: (available: boolean) => void;
+  onNavigationTracking?: (navigationId: string, active: boolean) => void;
+  onNavigation?: (state: NavigationState) => void;
+  onNavigationMap?: (map: NavigationMap) => void;
+  onNavigationChoices?: (choices: NavigationChoices) => void;
+  onNavigationNotice?: (message: string, ok?: boolean) => void;
   /**
    * 网关下发的命令（协议 v1.1）。返回值就是回执载荷；抛错则回执 `ok:false`。
    * 未注册回调 = 该命令不被支持，会如实回 `unsupported`，而不是假装成功。
@@ -47,9 +63,25 @@ const PCM_FLUSH_MS = 200;
 /** 200ms @ 16kHz s16le mono = 6400 字节 */
 const PCM_MAX_BYTES = 6400;
 
+export class SessionControlError extends Error {
+  constructor(readonly code: string) {
+    super(code);
+  }
+}
+
+interface PendingSessionRequest {
+  id: string;
+  timer: number;
+  resolve: (page: SessionPage) => void;
+  reject: (error: SessionControlError) => void;
+}
+
 export class LensClient {
   private ws: WebSocket | null = null;
   private url = '';
+  private simulator = false;
+  private requestTextInput = false;
+  private pairedTextInput = false;
   private deviceName = '';
   private accessToken = '';
   private refreshToken = '';
@@ -62,6 +94,11 @@ export class LensClient {
   private refreshAttempted = false;
   private lostNotified = false;
   private lastRenderedSeq = Number.NEGATIVE_INFINITY;
+  private sessionControls = false;
+  private navigationAvailable = false;
+  private sessionRequestId = 0;
+  private jobRequests = new Map<string, (reply?: JobResult) => void>();
+  private pendingSession: PendingSessionRequest | null = null;
 
   private pingTimer: number | null = null;
   private pendingPings = 0;
@@ -76,14 +113,29 @@ export class LensClient {
     return this.state;
   }
 
-  configure(opts: { url: string; refreshToken?: string }): void {
+  requestNavigation(request: NavigationRequest): boolean {
+    return this.navigationAvailable && this.state === 'online' &&
+      this.sendJson({ type: 'navigation_request', ...request });
+  }
+
+  sendNavigationFix(navigationId: string, fix: NavigationFix): void {
+    if (this.navigationAvailable) this.sendJson({ type: 'navigation_location', navigationId, ...fix });
+  }
+
+  reportNavigationTracking(navigationId: string, ok: boolean): void {
+    if (this.navigationAvailable) this.sendJson({ type: 'navigation_tracking_result', navigationId, ok });
+  }
+
+  configure(opts: { url: string; refreshToken?: string; simulator?: boolean }): void {
     this.url = opts.url;
+    this.simulator = opts.simulator ?? false;
     if (opts.refreshToken !== undefined) this.refreshToken = opts.refreshToken;
   }
 
   /** 配对流程：WS 打开后第一帧发 pair。 */
   startPairing(url: string, code: string, deviceName: string): void {
     this.url = url;
+    this.simulator = false;
     this.pairCode = code;
     this.deviceName = deviceName;
     this.accessToken = '';
@@ -135,12 +187,80 @@ export class LensClient {
     this.sendJson({ type: 'page', dir });
   }
 
+  enableSimulatorInput(): void {
+    this.requestTextInput = true;
+  }
+
+  sendSimulatorText(input: string): boolean {
+    const text = input.trim();
+    if ((!this.simulator && !this.pairedTextInput) || this.state !== 'online' || this.ws?.readyState !== WebSocket.OPEN || !text) {
+      return false;
+    }
+    this.sendJson({ type: 'text', text });
+    return true;
+  }
+
   sendAbort(): void {
     this.sendJson({ type: 'abort' });
   }
 
   sendReset(): void {
     this.sendJson({ type: 'reset' });
+  }
+
+  async job<K extends keyof JobActions>(action: K, id = '', offset = 0): Promise<JobActions[K]> {
+    const requestId = `j${++this.sessionRequestId}`;
+    return new Promise((resolve, reject) => {
+      const complete = (reply?: JobResult) => {
+        window.clearTimeout(timer);
+        this.jobRequests.delete(requestId);
+        if (reply?.ok && reply.data) resolve(reply.data as JobActions[K]);
+        else reject(new Error('Job unavailable'));
+      };
+      const timer = window.setTimeout(complete, 8000);
+      this.jobRequests.set(requestId, complete);
+      if (this.state !== 'online' || !this.sendJson({ type: 'job_request', requestId, action, id, offset })) complete();
+    });
+  }
+
+  async manageSessions(action: SessionAction, id = '', offset = 0): Promise<SessionPage> {
+    if (!this.sessionControls || this.state !== 'online' || this.ws?.readyState !== WebSocket.OPEN) {
+      throw new SessionControlError('unavailable');
+    }
+    if (this.pendingSession) throw new SessionControlError('busy');
+    const requestId = `s${++this.sessionRequestId}`;
+    return new Promise<SessionPage>((resolve, reject) => {
+      const timer = window.setTimeout(() => this.failSessionRequest('unavailable'), 8000);
+      this.pendingSession = { id: requestId, timer, resolve, reject };
+      if (!this.sendJson({ type: 'session_request', requestId, action, id, offset })) {
+        this.failSessionRequest('unavailable');
+      }
+    });
+  }
+
+  private takePendingSession(): PendingSessionRequest | null {
+    const request = this.pendingSession;
+    this.pendingSession = null;
+    if (request) window.clearTimeout(request.timer);
+    return request;
+  }
+
+  private failSessionRequest(code: string): void {
+    this.takePendingSession()?.reject(new SessionControlError(code));
+  }
+
+  private handleSessionResult(result: SessionResult): void {
+    if (this.pendingSession?.id !== result.requestId) return;
+    const request = this.takePendingSession();
+    if (result.ok) request?.resolve(result.state);
+    else request?.reject(new SessionControlError(result.error));
+  }
+
+  private setSessionControls(available: boolean): void {
+    if (this.sessionControls === available) return;
+    this.sessionControls = available;
+    if (!available) this.failSessionRequest('unavailable');
+    this.events.onSessionControls?.(available);
   }
 
   /**
@@ -170,13 +290,27 @@ export class LensClient {
 
   private setState(state: ConnState, detail?: string): void {
     this.state = state;
+    if (state !== 'online') {
+      this.pairedTextInput = false;
+      this.navigationAvailable = false;
+      this.events.onNavigationAvailable?.(false);
+      this.setSessionControls(false);
+      for (const cancel of this.jobRequests.values()) cancel();
+      this.events.onPlaces?.([]);
+      this.events.onJobs?.(false);
+    }
     this.events.onState?.(state, detail);
   }
 
   private openSocket(): void {
     let ws: WebSocket;
     try {
-      ws = new WebSocket(this.url);
+      const endpoint = new URL(this.url);
+      endpoint.searchParams.set('navigation', '1');
+      if (this.requestTextInput && !this.simulator) {
+        endpoint.searchParams.set('input', 'text');
+      }
+      ws = new WebSocket(endpoint.href);
     } catch (err) {
       console.warn('[ws] 创建 WebSocket 失败:', err);
       this.scheduleReconnect();
@@ -191,6 +325,10 @@ export class LensClient {
       this.refreshAttempted = false;
       // 新连接：服务器会用 resume 重放当前帧，seq 过滤基线重置
       this.lastRenderedSeq = Number.NEGATIVE_INFINITY;
+      if (this.simulator) {
+        this.setState('authing');
+        return;
+      }
       if (this.pairCode) {
         this.sendJson({ type: 'pair', code: this.pairCode, deviceName: this.deviceName });
       } else if (this.accessToken) {
@@ -246,10 +384,14 @@ export class LensClient {
         this.sendHello();
         break;
       case 'hello_ok':
+        this.pairedTextInput = msg.textInput === true;
         this.resetBackoff();
         this.lostNotified = false;
         this.refreshAttempted = false;
         this.setState('online');
+        this.setSessionControls(msg.sessionControls === true);
+        this.navigationAvailable = msg.navigation === true;
+        this.events.onNavigationAvailable?.(this.navigationAvailable);
         this.startHeartbeat();
         // resume 帧直接渲染即恢复现场
         if (msg.resume && msg.resume.type === 'frame') this.handleFrame(msg.resume);
@@ -270,6 +412,33 @@ export class LensClient {
       case 'cmd':
         void this.handleCmd(msg.cmd, msg.id);
         break;
+      case 'places':
+        if (Array.isArray(msg.items)) this.events.onPlaces?.(msg.items);
+        break;
+      case 'navigation_tracking':
+        if (this.navigationAvailable) this.events.onNavigationTracking?.(msg.navigationId, msg.active);
+        break;
+      case 'navigation_state':
+        if (this.navigationAvailable) this.events.onNavigation?.(msg);
+        break;
+      case 'navigation_map':
+        if (this.navigationAvailable) this.events.onNavigationMap?.(msg);
+        break;
+      case 'navigation_choices':
+        if (this.navigationAvailable) this.events.onNavigationChoices?.(msg);
+        break;
+      case 'navigation_notice':
+        if (this.navigationAvailable) this.events.onNavigationNotice?.(msg.message, msg.ok);
+        break;
+      case 'job_update':
+        this.events.onJobs?.(msg.groups !== null);
+        break;
+      case 'job_result':
+        this.jobRequests.get(msg.requestId)?.(msg);
+        break;
+      case 'session_result':
+        this.handleSessionResult(msg);
+        break;
       default:
         // 未知消息类型静默忽略：协议扩展靠"两端都容忍未知"来保持加法安全
         break;
@@ -278,14 +447,17 @@ export class LensClient {
 
   /** 执行一条下行命令并回执。失败也必须回执，否则网关会一直挂着这个 id。 */
   private async handleCmd(cmd: string, id: string): Promise<void> {
+    const socket = this.ws;
     if (!this.events.onCmd) {
       this.sendJson({ type: 'cmd_result', id, ok: false, error: 'unsupported' });
       return;
     }
     try {
       const data = await this.events.onCmd(cmd);
+      if (socket !== this.ws) return;
       this.sendJson({ type: 'cmd_result', id, ok: true, data });
     } catch (err) {
+      if (socket !== this.ws) return;
       this.sendJson({
         type: 'cmd_result',
         id,
@@ -353,7 +525,7 @@ export class LensClient {
 
   private scheduleReconnect(): void {
     if (this.reconnectTimer !== null) return; // 单飞
-    if (!this.refreshToken && !this.accessToken && !this.pairCode) {
+    if (!this.simulator && !this.refreshToken && !this.accessToken && !this.pairCode) {
       this.setState('unpaired');
       return;
     }

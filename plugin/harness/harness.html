@@ -73,6 +73,31 @@
         border-radius: 8px;
         padding: 9px 10px;
       }
+      .text-test {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 8px;
+      }
+      .text-test[hidden] { display: none; }
+      .text-test label, .text-test p { grid-column: 1 / -1; }
+      .text-test label { color: var(--dim); font-size: 14px; }
+      .text-test input {
+        min-width: 0;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: var(--panel);
+        color: var(--fg);
+        padding: 10px 12px;
+        font: inherit;
+      }
+      .text-test button:disabled { opacity: 0.5; cursor: default; }
+      .text-test p { margin: 0; color: var(--dim); font-size: 13px; }
+      .gps-test { max-width: 670px; margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; }
+      .gps-test summary { cursor: pointer; }
+      .gps-test label { display: block; margin: 8px 0 4px; color: var(--dim); font-size: 14px; }
+      .gps-test textarea { display: block; width: 100%; box-sizing: border-box; background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 8px; padding: 8px; font: 13px monospace; }
+      .gps-test .controls { margin-top: 6px; }
+      .gps-test output { display: block; margin-top: 6px; color: var(--dim); font-size: 13px; }
       .controls.fx { font-size: 13px; color: var(--dim); }
       .controls.fx label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
       .mic { font-size: 13px; color: var(--dim); }
@@ -113,6 +138,36 @@
         <div class="glasses-shell">
           <div id="glassesScreen" class="glasses-screen"></div>
         </div>
+        <form id="simulatorTextForm" class="controls text-test" hidden>
+          <label for="simulatorText">文字测试</label>
+          <input id="simulatorText" type="text" maxlength="4000" placeholder="输入一句话，按 Enter 发送"
+                 autocomplete="off" required />
+          <button id="simulatorTextSend" type="submit" disabled>发送</button>
+          <p id="simulatorTextStatus" role="status" hidden></p>
+        </form>
+        <details class="gps-test">
+          <summary>导航定位测试</summary>
+          <div class="controls">
+            <label for="gpsSource">定位来源</label>
+            <select id="gpsSource">
+              <option value="browser">浏览器定位</option>
+              <option value="replay">模拟轨迹</option>
+            </select>
+          </div>
+          <label for="gpsTrace">每行输入纬度、经度，可附加精度（米）</label>
+          <textarea id="gpsTrace" rows="4" spellcheck="false">37.7955,-122.3937
+37.79566,-122.39386
+37.79582,-122.39402
+37.79598,-122.39418</textarea>
+          <div class="controls">
+            <button id="gpsSet" type="button">载入起点</button>
+            <button id="gpsNext" type="button">下一点</button>
+            <button id="gpsPlay" type="button">播放</button>
+            <button id="gpsPause" type="button">暂停</button>
+          </div>
+          <output id="gpsStatus"></output>
+        </details>
+        <a id="simulatorMode" href="?mode=pair">测试设备配对</a>
         <div class="controls">
           <select id="gestureKind">
             <option value="tap">Tap (CLICK, eventType omitted)</option>

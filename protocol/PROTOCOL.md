@@ -31,7 +31,7 @@
 { "type": "hello", "token": "<accessToken>", "client": "plugin", "version": "0.1.0" }
 // S→C —— resume 携带当前帧，客户端直接渲染即恢复现场
 { "type": "hello_ok", "deviceId": "dev_a1b2c3", "exp": 1760000000,
-  "server": "lens-gateway/0.1.0", "resume": { /* frame 消息原样 */ } }
+  "server": "lens-gateway/0.1.3", "sessionControls": true, "resume": { /* frame 消息原样 */ } }
 ```
 accessToken 过期 → `{"type":"error","code":"token_expired"}`，客户端用 refreshToken 换新：
 ```jsonc
@@ -50,9 +50,15 @@ accessToken 过期 → `{"type":"error","code":"token_expired"}`，客户端用 
 | `{"type":"page","dir":"next"\|"prev"}` | 翻页（阅读态） |
 | `{"type":"abort"}` | 打断当前 agent run |
 | `{"type":"reset"}` | 清屏回待机 |
+| `{"type":"session_request","requestId":"s1","action":"list"}` | 读取本设备当前会话和历史 |
 | `{"type":"ping","t":123}` | 心跳（建议 20s），服务器回 `pong` |
 | `{"type":"telemetry","data":{…}}` | **v1.1** 主动上报一次遥测，见 §2.1 |
 | `{"type":"cmd_result","id":"c1","ok":true,"data":{…}}` | **v1.1** 命令回执，见 §2.2 |
+
+`hello_ok.sessionControls` 为真时，手机可发送 `session_request`。`list` 接受可选 `offset`，
+`new` 开启新会话，`resume` 和 `end` 需要会话 `id`。网关使用本连接认证出的设备，
+回执为 `session_result` 并回显 `requestId`。成功时 `state` 含 `active`、`sessions`、
+`nextOffset`，其中 `active` 可以为 `null`。结束会话后仍可从历史恢复。
 
 ### 2.1 遥测上报（v1.1）
 
@@ -196,3 +202,22 @@ C: ptt stop             S: frame S3「→ 工部」body=final 转写（短暂）
 C: page next            S: frame S7 foot=「2/3 ›」（免节流）
 （60s 无操作）           S: frame S0（渐隐回待机）
 ```
+
+### 设备定位和附近地点（0.1.3）
+
+模型调用 `get_location` 时，Gateway 向发起设备下发 `cmd {id, cmd:"location"}`。
+设备回 `cmd_result {id, ok, data:{latitude, longitude}}`。无定位时返回 null 或失败，旧客户端可回复 unsupported。
+`weather` 和 `places_nearby` 可以通过 `use_current_location=true` 使用本轮已取得的坐标。结果 `places {items}`
+只送到该设备，包含名称、地址、坐标、直线距离（米）和第三方署名。手机与眼镜使用同一批结果。
+
+### 实时导航预览（0.1.4）
+
+新版客户端在 WebSocket URL 带 `navigation=1`，网关确认可用时通过
+`hello_ok.navigation=true` 宣告能力。手机用 `navigation_request` 开始或停止，
+开始参数为 `destination` 或最近候选列表的 1-based `choice`，`mode` 为 `walk`
+或 `bicycle`。语音通过 Agent 导航工具将同样的操作交给当前设备。
+
+客户端用 `navigation_tracking_result` 回应 `navigation_tracking`，并带
+`navigationId` 上报 `navigation_location`（经纬度、水平精度和时间戳）。
+`navigation_state` 提供状态、当前提示和路线版本，`navigation_map` 提供同版本街道
+图块与署名；缺少底图时 `map=null`。眼镜提示沿用 `frame`，导航前台状态为 `NAV`。

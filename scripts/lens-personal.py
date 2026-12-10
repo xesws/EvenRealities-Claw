@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import fcntl
+
+import codex_jobs
 import json
 import os
 import secrets
@@ -67,7 +70,9 @@ def persistent_key(root: Path, name: str, db_file: str) -> str:
 
 def provision_secrets(directory: Path, env: dict) -> None:
     private_directory(directory)
+    env.setdefault("LENS_GOOGLE_PLACES_KEY", "")
     names = {
+        "google_places_key": "LENS_GOOGLE_PLACES_KEY",
         "llm_api_key": "LENS_BOOTSTRAP_LLM_KEY",
         "agent_token": "LENS_BOOTSTRAP_AGENT_TOKEN",
         "memory_token": "LENS_BOOTSTRAP_MEMORY_TOKEN",
@@ -102,6 +107,8 @@ def prepare(root: Path, dev: Path, env: dict, gateway_source: Path | None) -> No
     if gateway_source is not None:
         migrate(gateway_source.expanduser(), root / "gateway",
                 ("config.json", "devices.json", "jwt.secret", "control.secret"))
+    private_directory(root / "job-deliveries")
+    create_once(root / "agent/jobs.secret", secrets.token_hex(32).encode())
     token = create_once(root / "gateway/agent-auth.secret", secrets.token_hex(32).encode())
     env["LENS_BOOTSTRAP_AGENT_TOKEN"] = token.decode().strip()
 
@@ -138,7 +145,18 @@ def prepare(root: Path, dev: Path, env: dict, gateway_source: Path | None) -> No
                 mounts.append({"type": "bind", "source": str(empty_file),
                                "target": "/workspace/" + file.relative_to(dev).as_posix(), "read_only": True})
     env["LENS_CONTAINER_WRITE_ROOTS"] = ":".join(write_roots)
-    if REPO.is_relative_to(dev):
+    cwd = config.get("cwd")
+    if cwd is not None:
+        if not isinstance(cwd, str) or not cwd.strip():
+            raise ValueError("workspace.json cwd must be a writable project directory")
+        path = (dev / cwd).resolve(strict=True)
+        if not path.is_dir() or not path.is_relative_to(dev):
+            raise ValueError(f"Invalid workspace cwd: {cwd}")
+        target = Path("/workspace") / path.relative_to(dev)
+        if not any(target.is_relative_to(project) for project in write_roots):
+            raise ValueError(f"workspace.json cwd is outside the writable projects: {cwd}")
+        env["LENS_CONTAINER_CWD"] = str(target)
+    elif REPO.is_relative_to(dev):
         env.setdefault("LENS_CONTAINER_CWD", "/workspace/" + REPO.relative_to(dev).as_posix())
     override = root / "workspace.compose.json"
     temporary = override.with_suffix(".tmp")
@@ -185,14 +203,44 @@ def main() -> None:
     )
     if args.command == "up" and not env["LENS_BOOTSTRAP_LLM_KEY"]:
         raise ValueError("Set LENS_LLM_API_KEY or OPENAI_API_KEY before starting Lens")
+    credential = codex_jobs.credentials() if args.command == "up" else None
+    if args.command in ("up", "down") and root.is_dir():
+        (root / "worker.stop").touch()
+        with (root / "worker.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    if args.command == "down":
+        workers = subprocess.check_output(["docker", "ps", "-aq", "--filter", "label=lens.worker=" + project],
+                                          text=True).split()
+        if workers:
+            subprocess.run(["docker", "rm", "-f", *workers], check=True)
+        compose.extend(["--profile", "codex"])
     if args.command == "up":
+        if not env.get("LENS_GOOGLE_PLACES_KEY"):
+            profile_id = hashlib.sha256(os.fsencode(root)).hexdigest()[:20]
+            default_key = Path.home() / ".config/lens-personal" / profile_id / "google_places_key"
+            key_path = Path(env.get("LENS_GOOGLE_PLACES_KEY_FILE") or default_key).expanduser()
+            if key_path.is_file():
+                env["LENS_GOOGLE_PLACES_KEY"] = key_path.read_text().strip()
         provision_secrets(secret_dir, env)
+        if credential:
+            private_directory(secret_dir / "codex")
+            codex_jobs.write_credential(secret_dir / "codex", credential)
+            subprocess.run(["docker", "build", "-t", codex_jobs.IMAGE, str(REPO / "deploy/codex-worker")],
+                           check=True)
+            compose.extend(["--profile", "codex"])
+            env["LENS_JOB_TOKEN_PATH"] = "/state/jobs.secret"
     commands = {
         "up": ["up", "-d", "--build", "--force-recreate", "--wait"],
         "down": ["down"],
         "check": ["config", "--quiet"],
     }
     subprocess.run(compose + commands[args.command], check=True, env=env)
+    if credential:
+        (root / "worker.stop").unlink(missing_ok=True)
+        with (root / "logs/worker.log").open("a") as log:
+            subprocess.Popen([sys.executable, str(REPO / "scripts/codex_jobs.py"), str(root), project,
+                              str(secret_dir / "codex")], env=env, start_new_session=True,
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log)
     if args.command == "down" and secret_dir.is_dir() and not secret_dir.is_symlink():
         shutil.rmtree(secret_dir)
 

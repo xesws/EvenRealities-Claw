@@ -20,10 +20,11 @@ from aiohttp.test_utils import TestServer
 
 from lens_agent import policy, skills, tools
 from lens_agent.audit import Audit
+from lens_agent.dispatch import dispatch
 from lens_agent.llm.base import LLMReply, ToolCall
 from lens_agent.llm.deepseek import (DEFAULT_MODEL, THINKING_DISABLED, DeepSeekProvider,
                                      MissingApiKey, read_api_key)
-from lens_agent.loop import MAX_TURNS, AgentLoop, ChatRequest
+from lens_agent.loop import MAX_TURNS, REASONING_BUDGET_MS, AgentLoop, ChatRequest
 
 
 def sse(*chunks: dict) -> bytes:
@@ -49,11 +50,13 @@ async def stub_llm():
     走真的 HTTP + 真的 aiohttp 流式读取，因此连"分片正好切在 JSON 中间"
     这类问题也能被覆盖 —— 直接调 `_consume` 是测不到的。
     """
-    state: dict = {"body": b"", "seen": None, "status": 200}
+    state: dict = {"body": b"", "seen": None, "requests": [], "responses": [], "status": 200}
 
     async def handler(request: web.Request) -> web.Response:
         state["seen"] = await request.json()
-        return web.Response(body=state["body"], status=state["status"],
+        state["requests"].append(state["seen"])
+        body = state["responses"].pop(0) if state["responses"] else state["body"]
+        return web.Response(body=body, status=state["status"],
                             content_type="text/event-stream")
 
     app = web.Application()
@@ -77,10 +80,10 @@ class TestReasoningNeverReachesTheScreen:
             finish("stop"))
         seen: list[str] = []
         reply = await provider.complete([{"role": "user", "content": "x"}], [],
-                                        sink=lambda t: _collect(seen, t))
+                                        sink=lambda t: _collect(seen, t), reasoning_effort="medium")
         assert reply.text == "243"
         assert seen == ["243"], "思维链一个字都不能进 sink（sink 直连眼镜）"
-        assert reply.reasoning_chars > 0, "但要记下长度，用于发现服务端行为变化"
+        assert reply.reasoning_chars > 0 and not reply.reasoning_content
 
     async def test_reasoning_only_stream_yields_empty_text(self, stub_llm):
         """极端情况：整条流全是思维链。上屏内容必须是空，而不是内心独白。"""
@@ -90,13 +93,53 @@ class TestReasoningNeverReachesTheScreen:
         reply = await provider.complete([], [], sink=lambda t: _collect(seen, t))
         assert reply.text == "" and seen == []
 
-    async def test_thinking_is_always_disabled_in_the_request(self, stub_llm):
-        """关思考是延迟预算的前提：实测首字 5.75s（开）vs 2.94s（关）。"""
+    async def test_background_call_can_leave_thinking_disabled(self, stub_llm):
         provider, state = stub_llm
         state["body"] = sse(delta(content="ok"), finish("stop"))
         await provider.complete([], [])
         assert state["seen"]["thinking"] == THINKING_DISABLED
+        assert "reasoning_effort" not in state["seen"]
         assert state["seen"]["stream"] is True
+
+    @pytest.mark.parametrize("question, expected", [
+        ("早上好", "medium"), ("你好，在吗", "medium"),
+        ("帮我写一个二叉树", "max"), ("把这个函数改一下", "max"), ("思考一下这件事", "max"),
+        ("但是还有一个问题", "max"), ("话说我有个想法", "max"),
+        ("接下来需要做什么", "max"), ("给一个计划", "max"),
+        ("Write a Python function", "max"),
+    ])
+    async def test_agent_routes_effort_on_the_wire(self, stub_llm, monkeypatch, question, expected):
+        monkeypatch.setenv("LENS_AGENT_MODE", "personal")
+        provider, state = stub_llm
+        state["body"] = sse(delta(content="ok"), finish("stop"))
+        assert await AgentLoop(provider).run(ChatRequest("s", question), _noop_emit) == "ok"
+        assert state["seen"]["thinking"] == {"type": "enabled"}
+        assert state["seen"]["reasoning_effort"] == expected
+
+    async def test_tool_reasoning_is_replayed_only_within_the_turn(self, stub_llm, monkeypatch, tmp_path):
+        monkeypatch.setenv("LENS_AGENT_MODE", "personal")
+        provider, state = stub_llm
+        state["responses"] = [
+            sse(delta(reasoning_content="fixture-private-"), delta(reasoning_content="scratchpad"),
+                delta(tool_calls=[{"index": 0, "id": "clock", "type": "function",
+                                   "function": {"name": "dispatch", "arguments": '{"name":"now"}'}}]), finish("tool_calls")),
+            sse(delta(reasoning_content="private-final"), delta(content="查到了。"), finish("stop")),
+            sse(delta(content="好的。"), finish("stop")),
+        ]
+        events = []
+
+        async def emit(kind, payload):
+            events.append((kind, payload))
+
+        loop = AgentLoop(provider, Audit(tmp_path / "audit"))
+        assert await loop.run(ChatRequest("clock", "思考一下，现在几点了？"), emit) == "查到了。"
+        assert await loop.run(ChatRequest("clock", "知道了"), emit) == "好的。"
+        initial, next_call, next_turn = state["requests"]
+        assert [req["reasoning_effort"] for req in state["requests"]] == ["max", "max", "medium"]
+        assert "reasoning_content" not in initial["messages"][-1]
+        assert next_call["messages"][-2]["reasoning_content"] == "fixture-private-scratchpad"
+        assert next_call["messages"][-1]["tool_call_id"] == "clock"
+        assert "private" not in json.dumps([events, next_turn])
 
 
 async def _collect(bucket: list[str], text: str) -> None:
@@ -254,9 +297,11 @@ class FakeLLM:
     def __init__(self, *replies: LLMReply) -> None:
         self.replies = list(replies)
         self.calls: list[tuple[list[dict], list[dict]]] = []
+        self.timeouts: list[float] = []
 
-    async def complete(self, messages, tools_, *, sink=None, timeout=30.0) -> LLMReply:
+    async def complete(self, messages, tools_, *, sink=None, timeout=30.0, reasoning_effort=None) -> LLMReply:
         self.calls.append((messages, tools_))
+        self.timeouts.append(timeout)
         reply = self.replies.pop(0) if self.replies else LLMReply(text="（没词了）")
         if sink and reply.text:
             await sink(reply.text)
@@ -351,7 +396,7 @@ class TestLoop:
         class Boom:
             model, name = "x", "x"
 
-            async def complete(self, messages, tools, *, sink=None, timeout=None):
+            async def complete(self, messages, tools, *, sink=None, timeout=None, reasoning_effort=None):
                 if sink is not None:
                     await sink("光会偏")
                 raise RuntimeError("HTTP 429 Too Many Requests")
@@ -366,6 +411,12 @@ class TestLoop:
         for i in range(10):
             await loop.run(ChatRequest(session_key="s", message=f"问{i}"), _noop_emit)
         assert [turn.answer for turn in loop.history["s"].turns] == [f"答{i}" for i in range(10)]
+
+    async def test_reasoning_without_an_answer_is_incomplete(self):
+        loop = AgentLoop(FakeLLM(LLMReply(reasoning_chars=100, finish_reason="length")))
+        request = ChatRequest("s", "思考一下")
+        assert "模型未生成正文" in await loop.run(request, _noop_emit)
+        assert request.status == "incomplete"
 
     async def test_reset_clears_only_that_session(self):
         loop = AgentLoop(FakeLLM(LLMReply(text="a"), LLMReply(text="b")))
@@ -580,13 +631,11 @@ class TestAuditCoversInterruptions:
             budget_ms=5000, parameters={}, handler=_hang, label="挂住")
         skill = skills.Skill(name="t", system_prompt="", tools=("hang",), budget_ms=5000)
         path = tmp_path / "audit.jsonl"
-        loop = AgentLoop(FakeLLM(), Audit(path))
         call = ToolCall(id="c1", name="hang", arguments="{}")
-        req = ChatRequest(session_key="s", message="x")
         try:
             task = asyncio.ensure_future(
-                loop._invoke(req, skill, call, deadline=asyncio.get_running_loop().time() + 5,
-                             emit=_noop_emit))
+                dispatch(skill, call, session_key="s", audit=Audit(path),
+                         deadline=asyncio.get_running_loop().time() + 5, emit=_noop_emit))
             await asyncio.sleep(0.02)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -603,9 +652,7 @@ class TestAuditCoversInterruptions:
 class TestBudgetCeilingDoesNotClipSkills:
     """网关的单轮预算是**上限**，不能把 skill 自己声明的预算压掉。
 
-    `lens_agent/loop.py` 取 `min(req.budget_ms, skill.budget_ms)`。所以网关默认值
-    一旦小于某个 skill 的预算，那个 skill 就永远拿不到自己声明的时间 ——
-    AGENT-LAYER §9.2 的预算表会静默失效。
+    网关预算约束整轮，包含按思考强度调整后的 skill 预算。
 
     这不是假想：weather skill 声明 9000ms，而网关默认曾经是 8000ms，
     天气问答在模型稍慢时必然降级，屏幕上打出「预算耗尽」。**单测全绿，
@@ -620,22 +667,22 @@ class TestBudgetCeilingDoesNotClipSkills:
         from lens_gateway.config import AgentConfig
 
         ceiling = AgentConfig().budget_ms
+        assert max(REASONING_BUDGET_MS.values()) <= ceiling
         for skill in self._skills():
             assert skill.budget_ms <= ceiling, (
                 f"skill「{skill.name}」声明 {skill.budget_ms}ms，但网关默认预算只有 "
                 f"{ceiling}ms —— min() 会把它压到 {ceiling}ms，这个 skill 的预算是假的")
 
-    def test_the_clamp_is_what_makes_this_matter(self) -> None:
-        """把 min() 的语义钉住：预算低的一方说了算。
-
-        哪天有人把它改成 max()，上面那条测试就失去意义了，得有人喊一声。
-        """
-        import inspect
-
-        src = inspect.getsource(AgentLoop.run)
-        assert "min(req.budget_ms, skill.budget_ms)" in src, (
-            "预算的合成方式变了，请重新确认 test_gateway_default_budget_covers_every_skill "
-            "还成不成立")
+    async def test_caller_budget_caps_max_effort(self, monkeypatch) -> None:
+        monkeypatch.setenv("LENS_AGENT_MODE", "personal")
+        model = FakeLLM(LLMReply(text="ok"), LLMReply(text="ok"), LLMReply(text="ok"))
+        loop = AgentLoop(model)
+        await loop.run(ChatRequest("s", "早上好", budget_ms=25_000), _noop_emit)
+        await loop.run(ChatRequest("s", "但是还有一件事", budget_ms=25_000), _noop_emit)
+        await loop.run(ChatRequest("s", "思考一下", budget_ms=3_000), _noop_emit)
+        assert 7 <= model.timeouts[0] <= 8
+        assert 19 <= model.timeouts[1] <= 20
+        assert 2 <= model.timeouts[2] <= 3
 
 
 class TestEnglishModeLeaksNoChinese:

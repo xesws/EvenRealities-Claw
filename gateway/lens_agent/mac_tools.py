@@ -6,7 +6,7 @@ import os
 import shutil
 
 from . import workspace
-from .tools import Capability, Tool, _t
+from .tools import Capability, Tool, _t, registered_tool
 
 _MAX_GIT_CHARS = 8_000
 _MAX_CLIP_READ_CHARS = 4_000
@@ -67,32 +67,10 @@ async def _git_info(args: dict) -> str:
     return f"git {action} ({repo}):\n{out}"
 
 
-GIT_INFO = Tool(
+GIT_INFO = registered_tool(
     name="git_info",
-    description=_t(
-        "只读查看工作区 Git 仓库状态（status / log / diff / branch）。",
-        "Inspect a workspace Git repository read-only (status, log, diff, or branch).",
-    ),
     capability=Capability.READ,
     budget_ms=2500,
-    parameters={
-        "type": "object",
-        "properties": {
-            "action": {
-                "type": "string",
-                "enum": ["status", "log", "diff", "branch"],
-                "description": "Read-only git query to run (default status).",
-            },
-            "path": {
-                "type": "string",
-                "description": "Repository directory inside allowed workspace roots. Omit for default repo.",
-            },
-            "limit": {
-                "type": "integer",
-                "description": "Commit count when action='log' (default 10, max 25).",
-            },
-        },
-    },
     handler=_git_info,
     label=_t("查Git", "Git"),
 )
@@ -124,16 +102,10 @@ async def _clipboard_read(_args: dict) -> str:
     return text
 
 
-CLIPBOARD_READ = Tool(
+CLIPBOARD_READ = registered_tool(
     name="clipboard_read",
-    description=_t(
-        "读取当前 Mac 剪贴板里的文本内容。用户问「我刚才复制了什么」「帮我看下剪贴板」时用它。",
-        "Read the current text from the macOS clipboard. Use when the user asks about "
-        "what they just copied.",
-    ),
     capability=Capability.READ,
     budget_ms=1000,
-    parameters={"type": "object", "properties": {}},
     handler=_clipboard_read,
     label=_t("读剪贴", "Clip"),
 )
@@ -164,21 +136,10 @@ async def _clipboard_write(args: dict) -> str:
     return _t(f"已复制 {len(text)} 个字符到剪贴板。", f"Copied {len(text)} characters to the clipboard.")
 
 
-CLIPBOARD_WRITE = Tool(
+CLIPBOARD_WRITE = registered_tool(
     name="clipboard_write",
-    description=_t(
-        "把指定文本复制到 Mac 剪贴板。用户说「帮我复制到剪贴板」时用它。",
-        "Copy text to the macOS clipboard when the user asks to copy or save a draft there.",
-    ),
     capability=Capability.WRITE,
     budget_ms=1000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "text": {"type": "string", "description": "Plain text to place on the macOS clipboard."},
-        },
-        "required": ["text"],
-    },
     handler=_clipboard_write,
     label=_t("写剪贴", "Copy"),
     resources=("macos://clipboard",),

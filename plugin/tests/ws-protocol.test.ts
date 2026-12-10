@@ -51,6 +51,9 @@ beforeEach(() => {
     onAuthLost: () => events.push('authLost'),
     onConnectionLost: () => events.push('lost'),
     onServerError: (c) => events.push(`err:${c}`),
+    onSessionControls: (available) => events.push(`sessions:${available}`),
+    onNavigationAvailable: available => events.push(`navigation:${available}`),
+    onNavigationTracking: (id, active) => events.push(`track:${id}:${active}`),
   });
   h = { client, states, frames, events, paired };
 });
@@ -66,7 +69,7 @@ describe('配对流程', () => {
   it('pair → pair_ok → hello → hello_ok，一条连接走完', () => {
     h.client.startPairing(URL, '123456', '我的手机');
     const ws = StubSocket.last;
-    expect(ws.url).toBe(URL);
+    expect(ws.url).toBe(`${URL}?navigation=1`);
 
     ws.accept();
     expect(ws.ofType('pair')[0]).toMatchObject({ code: '123456', deviceName: '我的手机' });
@@ -135,6 +138,74 @@ describe('resume 与 seq 过滤', () => {
     StubSocket.last.push({ type: 'hello_ok', resume: frame(1, '重启后的第一帧') });
 
     expect(h.frames.map((f) => f.seq)).toEqual([999, 1]);
+  });
+});
+
+describe('手机会话控制', () => {
+  it('requires the capability and correlates replies by request ID', async () => {
+    await expect(h.client.manageSessions('list')).rejects.toMatchObject({ code: 'unavailable' });
+    h.client.configure({ url: URL, simulator: true });
+    h.client.connect();
+    const ws = StubSocket.last;
+    ws.accept();
+    ws.push({ type: 'hello_ok', sessionControls: true });
+    expect(h.events).toContain('sessions:true');
+
+    const pending = h.client.manageSessions('resume', 'saved');
+    const request = ws.ofType('session_request')[0];
+    expect(request).toMatchObject({ action: 'resume', id: 'saved', offset: 0 });
+    expect(request).not.toHaveProperty('sessionKey');
+    ws.push({ type: 'session_result', requestId: 'stale', ok: false, error: 'unexpected' });
+    const page = { active: null, sessions: [], nextOffset: null };
+    ws.push({ type: 'session_result', requestId: request.requestId, ok: true, state: page });
+    await expect(pending).resolves.toEqual(page);
+
+    const disconnected = h.client.manageSessions('new');
+    const failed = expect(disconnected).rejects.toMatchObject({ code: 'unavailable' });
+    ws.drop();
+    await failed;
+    expect(h.events).toContain('sessions:false');
+  });
+});
+
+describe('导航协议', () => {
+  it('allows unauthenticated simulator navigation after capability negotiation', () => {
+    h.client.configure({ url: `${URL}?id=sim1`, simulator: true });
+    h.client.connect();
+    const ws = StubSocket.last;
+    expect(new window.URL(ws.url).search).toBe('?id=sim1&navigation=1');
+    ws.accept();
+    ws.push({ type: 'hello_ok', navigation: true });
+    expect(h.events).toContain('navigation:true');
+    expect(h.client.requestNavigation({ action: 'start', destination: 'Ferry Building', mode: 'walk' })).toBe(true);
+    ws.push({ type: 'navigation_tracking', navigationId: 'r1', active: true });
+    expect(h.events).toContain('track:r1:true');
+    h.client.reportNavigationTracking('r1', true);
+    const fix = { latitude: 37.7955, longitude: -122.3937, accuracy: 8, timestamp: 1_800_000_000_000 };
+    h.client.sendNavigationFix('r1', fix);
+    expect(ws.ofType('navigation_request')).toEqual([
+      { type: 'navigation_request', action: 'start', destination: 'Ferry Building', mode: 'walk' },
+    ]);
+    expect(ws.ofType('navigation_tracking_result')).toEqual([{ type: 'navigation_tracking_result', navigationId: 'r1', ok: true }]);
+    expect(ws.ofType('navigation_location')).toEqual([{ type: 'navigation_location', navigationId: 'r1', ...fix }]);
+    ws.drop();
+    expect(h.events).toContain('navigation:false');
+    expect(h.client.requestNavigation({ action: 'stop' })).toBe(false);
+  });
+
+  it('never sends location or handles a tracking command from a gateway without navigation', () => {
+    h.client.configure({ url: URL, simulator: true });
+    h.client.connect();
+    const ws = StubSocket.last;
+    ws.accept();
+    ws.push({ type: 'hello_ok' });
+    ws.push({ type: 'navigation_tracking', navigationId: 'old', active: true });
+    h.client.reportNavigationTracking('old', true);
+    h.client.sendNavigationFix('old', { latitude: 0, longitude: 0, accuracy: 9, timestamp: Date.now() });
+    expect(h.events).not.toContain('track:old:true');
+    expect(ws.ofType('navigation_tracking_result')).toHaveLength(0);
+    expect(ws.ofType('navigation_location')).toHaveLength(0);
+    expect(h.client.requestNavigation({ action: 'start', choice: 1, mode: 'bicycle' })).toBe(false);
   });
 });
 
@@ -469,4 +540,49 @@ describe('协议扩展的加法安全', () => {
     expect(() => ws.onmessage?.({ data: '{ 这不是 json' })).not.toThrow();
     expect(h.client.getState()).toBe('online');
   });
+});
+
+it('keeps an asynchronous location fix bound to the originating connection', async () => {
+  let resolveFix!: (value: unknown) => void;
+  const received = vi.fn();
+  const client = new LensClient({
+    onCmd: () => new Promise(resolve => { resolveFix = resolve; }),
+    onPlaces: received,
+  });
+  try {
+    client.configure({ url: URL, refreshToken: 'RT' });
+    client.connect();
+    const first = StubSocket.last;
+    first.accept();
+    first.push({ type: 'hello_ok' });
+    first.push({ type: 'cmd', cmd: 'location', id: 'c1' });
+    client.disconnect();
+    client.connect();
+    const second = StubSocket.last;
+    second.accept();
+    resolveFix({ latitude: 10, longitude: 20 });
+    await Promise.resolve();
+    expect(second.ofType('cmd_result')).toHaveLength(0);
+    const item = { name: 'Cafe', distance: 25, address: 'A St', providers: [], location: { latitude: 10, longitude: 20 } };
+    second.push({ type: 'places', items: [item] });
+    expect(received).toHaveBeenLastCalledWith([item]);
+    client.disconnect();
+    expect(received).toHaveBeenLastCalledWith([]);
+  } finally {
+    client.disconnect();
+  }
+});
+
+it('negotiates typed input on the paired remote simulator socket', () => {
+  h.client.enableSimulatorInput();
+  h.client.startPairing(URL, '123456', 'Remote simulator');
+  const ws = StubSocket.last;
+  ws.accept();
+  expect(new globalThis.URL(ws.url).searchParams.get('input')).toBe('text');
+  expect(ws.ofType('pair')).toHaveLength(1);
+  expect(h.client.sendSimulatorText('before pairing')).toBe(false);
+  ws.push({ type: 'pair_ok', deviceId: 'dev_1', accessToken: 'AT', refreshToken: 'RT' });
+  ws.push({ type: 'hello_ok', textInput: true, resume: frame(1) });
+  expect(h.client.sendSimulatorText('你好')).toBe(true);
+  expect(ws.ofType('text')).toEqual([{ type: 'text', text: '你好' }]);
 });

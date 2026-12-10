@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lens · Nearby places</title>
+<style>
+* { box-sizing:border-box } body { margin:0; font: 15px/1.4 system-ui,sans-serif; color:#17221d; background:#fafcf9 }
+#map { height:200px } #status { padding:0 10px } ol { padding:0; margin:0; list-style:none }
+button { font:inherit; color:inherit; width:100%; text-align:left; background:transparent; padding:9px 12px; border:0; border-top:1px solid #d9dfda }
+button[aria-pressed=true] { background:#dcefe6 } a { display:inline-block; margin:0 12px 8px; color:#23573f } small { display:block; color:#43554c } footer { padding:6px 12px; font-size:12px }
+</style></head><body><div id="map"></div><div id="status" role="status"></div><ol></ol><footer>Google Maps</footer>
+<script>
+'use strict';
+const en = new URLSearchParams(location.search).get('lang')?.startsWith('en');
+const list = document.querySelector('ol');
+const status = document.querySelector('#status');
+const mapNode = document.querySelector('#map');
+let map, places = [], selected = -1;
+const markers = [];
+function select(i) {
+  selected = i;
+  [...list.children].forEach((li,index) => li.firstChild.setAttribute('aria-pressed',String(index === i)));
+  if (map) {
+    map.panTo(markers[i].position);
+    map.setZoom(16);
+    markers.forEach((m,index) => m.zIndex = index === i ? 100 : 1);
+  }
+}
+function draw() {
+  if (!map || !places.length) return;
+  const bounds = new google.maps.LatLngBounds();
+  for (const marker of markers) marker.map = null;
+  markers.length = 0;
+  places.forEach((p,i) => {
+    const position = {lat:p.location.latitude, lng:p.location.longitude};
+    const marker = new google.maps.marker.AdvancedMarkerElement({map,position,title:p.name});
+    marker.addListener('click', () => { select(i); list.children[i].scrollIntoView({block:'nearest'}); });
+    markers.push(marker);
+    bounds.extend(position);
+  });
+  if (places.length > 1) map.fitBounds(bounds,30);
+  else { map.setCenter(bounds.getCenter()); map.setZoom(16); }
+  if (selected >= 0) select(selected);
+}
+window.addEventListener('message', event => {
+  if (event.source !== parent || event.data?.type !== 'lens.places' || !Array.isArray(event.data.items)) return;
+  places = event.data.items;
+  selected = -1;
+  list.replaceChildren();
+  places.forEach((p,i) => {
+    const li = document.createElement('li'), button = document.createElement('button');
+    const address = document.createElement('small');
+    button.textContent = p.name + ' · ' + p.distance + ' m';
+    address.textContent = p.address;
+    button.append(address);
+    button.onclick = () => select(i);
+    const open = document.createElement('a');
+    const params = new URLSearchParams({api:'1', query:p.name + ' ' + p.address});
+    if (p.id) params.set('query_place_id', p.id);
+    open.href = 'https://www.google.com/maps/search/?' + params;
+    open.target = '_blank';
+    open.rel = 'noopener noreferrer';
+    open.textContent = en ? 'Open in Google Maps' : '在 Google 地图中打开';
+    li.append(button, open);
+    list.append(li);
+  });
+  const providers = new Set(places.flatMap(p => p.providers || []));
+  document.querySelector('footer').textContent = ['Google Maps', ...providers].join(' · ');
+  draw();
+});
+function unavailable() {
+  mapNode.hidden = true;
+  status.textContent = en ? 'Map unavailable. Nearby places are listed below.' : '地图暂不可用，地点列表如下。';
+}
+window.gm_authFailure = unavailable;
+(async () => {
+  const response = await fetch('/maps/config');
+  const {browserKey, mapId} = await response.json();
+  if (!browserKey) { mapNode.hidden = true; return; }
+  window.initLensMap = () => {
+    map = new google.maps.Map(mapNode,{mapId,zoom:14,center:{lat:0,lng:0},streetViewControl:false});
+    draw();
+  };
+  const script = document.createElement('script');
+  script.src = 'https://maps.googleapis.com/maps/api/js?' + new URLSearchParams({
+    key:browserKey, libraries:'marker', callback:'initLensMap', loading:'async', v:'weekly'
+  });
+  script.onerror = unavailable;
+  document.head.append(script);
+})().catch(unavailable);
+</script></body></html>

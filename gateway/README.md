@@ -87,10 +87,10 @@ PYTHONPATH=. .venv/bin/python -m tests.data.hud.scenes --regen          # HUD �
 
 - 模型 id 是 `deepseek-v4-flash`；`.env` 里那个带 `-0731` 后缀的**调不通**（HTTP 400），
   `0731` 是 checkpoint 名不是调用串
-- `thinking:{"type":"disabled"}` 必须显式带上：首 token **5.75s → 2.94s**，
-  而且 `prompt_tokens` 从 94 降到 **15** —— 开着思考时服务端会往前缀注入约 79 个 token
+- M6 实测关闭思考后，首 token 从 **5.75s 降到 2.94s**，`prompt_tokens` 从 94 降到 15。
+  当前主 Agent 默认使用 `medium`，写代码或命中思考、转折、计划等关键词时使用 `max`。
 - `reasoning_content` 与 `content` 平级、**确实出现在流式 delta 里**（实测 114 字）。
-  解析时只累计它的长度，不进正文、不进 sink
+  主 Agent 只在本轮工具续接时回传该字段。屏幕、日志和持久化会话只使用可见回复。
 - `stream=true` 与 `tool_calls` **能并存**（`finish_reason=tool_calls`，参数由 13 个分片拼出，
   带工具只多 0.17s）。但模型会**先流一段散文再吐 tool_calls**，那段散文里带 markdown 反引号 ——
   所以排版层强制剥 markdown 的兜底不能去掉

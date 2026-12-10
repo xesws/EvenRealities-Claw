@@ -15,21 +15,28 @@
  *    长按在 SDK 0.0.14 才有独立事件码（9/10），旧版会被降级成 CLICK（一次长按=两次误翻页）。
  */
 import {
+  AppLocationAccuracy,
   CreateStartUpPageContainer,
   EventSourceType,
   formatEvenHubPageContainerValidationError,
+  ImageContainerProperty,
+  ImageRawDataUpdate,
+  ImageRawDataUpdateResult,
   OsEventTypeList,
   RebuildPageContainer,
   TextContainerProperty,
   TextContainerUpgrade,
   validateEvenHubPageContainer,
   waitForEvenAppBridge,
+  type AppLocation,
   type DeviceInfo,
   type DeviceStatus,
   type EvenAppBridge,
 } from '@evenrealities/even_hub_sdk';
 import { BLANK, EVENT_CAPTURE_CONTAINER, HUD_TEXT, LAYOUT } from './hud';
-import type { FrameContainers, GlassesTelemetry } from './types';
+import { NAV_MAP_HEIGHT, NAV_MAP_WIDTH, NAV_MAP_X, NAV_MAP_Y } from './navigation-map';
+import { g2ImageUrl, isG2Png } from './g2-image';
+import type { FrameContainers, GlassesTelemetry, NavigationFix } from './types';
 
 export { LAYOUT } from './hud';
 
@@ -41,6 +48,7 @@ const RENDER_DEBOUNCE_MS = 120;
  * 没有超时就意味着 HUD 永久冻结，启动路径甚至会死锁。
  */
 const BRIDGE_TIMEOUT_MS = 5000;
+const NAV_MAP_CONTAINER = { containerID: 4, containerName: 'navMap' };
 
 /** 手势来源。protobuf 零值省略 ⇒ 缺省按 DUMMY_NULL 处理。 */
 export type InputSource = 'glassesL' | 'glassesR' | 'ring' | 'unknown';
@@ -149,10 +157,16 @@ export class GlassesController {
   /** SDK 解析失败而被丢掉的音频帧数。只用于日志降噪与测试断言。 */
   private pcmDropped = 0;
   private lastWritten: Partial<Record<keyof FrameContainers, string>> = {};
-  private pending: FrameContainers | null = null;
+  private frame: { containers: FrameContainers; navigation: boolean } | null = null;
+  private pending: { containers: FrameContainers; navigation: boolean } | null = null;
   private flushTimer: number | null = null;
   private flushing = false;
   private disposed = false;
+  private navigationLayout = false;
+  private navigationMap: string | null = null;
+  private displayedMap: string | null = null;
+  private blankMap: string | null = null;
+  private locationWatchGeneration = 0;
   /** createStartUpPageContainer 一个页面生命周期只能调一次，之后走 rebuild。 */
   private pageCreated = false;
 
@@ -187,6 +201,43 @@ export class GlassesController {
    *
    * 缺失的字段一律给 `null`，**绝不补 0** —— 网关那边分不清"电量 0%"和"没读到电量"。
    */
+  async location(): Promise<{ latitude: number; longitude: number } | null> {
+    const fix = await withTimeout('getAppLocation', this.bridge.getAppLocation({
+      accuracy: AppLocationAccuracy.Medium, timeoutMs: 2500,
+    }), null, 2750);
+    return fix ? { latitude: fix.latitude, longitude: fix.longitude } : null;
+  }
+
+  async watchNavigationLocation(callback: (fix: NavigationFix) => void): Promise<(() => Promise<void>) | null> {
+    const generation = ++this.locationWatchGeneration;
+    const unsubscribe = this.bridge.onAppLocationChanged((fix: AppLocation) => {
+      const { latitude, longitude, accuracy, heading, speed } = fix;
+      if (!Number.isFinite(latitude) || !Number.isFinite(longitude) ||
+          typeof accuracy !== 'number' || !Number.isFinite(accuracy) || accuracy < 0) return;
+      const supplied = fix.timestamp;
+      const timestamp = supplied && Number.isFinite(supplied)
+        ? (supplied < 1e11 ? supplied * 1000 : supplied)
+        : Date.now();
+      callback({ latitude, longitude, accuracy, timestamp, heading, speed });
+    });
+    const stop = async () => {
+      unsubscribe();
+      if (generation === this.locationWatchGeneration) {
+        await withTimeout('stopAppLocationUpdates', this.bridge.stopAppLocationUpdates(), false);
+      }
+    };
+    const started = Promise.resolve().then(() => this.bridge.startAppLocationUpdates({ accuracy: AppLocationAccuracy.High,
+      intervalMs: 1000, distanceFilter: 0 }));
+    if (!await withTimeout('startAppLocationUpdates', started, false)) {
+      unsubscribe();
+      // An unresponsive bridge can still acknowledge the subscription after our timeout.
+      // Stop that late subscription before releasing the watch slot.
+      void started.then(ok => ok ? stop() : undefined).catch(() => undefined);
+      return null;
+    }
+    return stop;
+  }
+
   async telemetry(): Promise<GlassesTelemetry> {
     if (this.deviceInfo === null) this.deviceInfo = await this.getDeviceInfo();
     const info = this.deviceInfo;
@@ -333,13 +384,13 @@ export class GlassesController {
 
   // ---------------------------------------------------------------- 容器
 
-  private buildProperties(): TextContainerProperty[] {
+  private buildProperties(navigation: boolean): TextContainerProperty[] {
     return LAYOUT.map(
       (def) =>
         new TextContainerProperty({
           xPosition: def.x,
           yPosition: def.y,
-          width: def.w,
+          width: navigation && def.name === 'body' ? NAV_MAP_X - 16 : def.w,
           height: def.h,
           borderWidth: 0,
           paddingLength: 0,
@@ -359,13 +410,18 @@ export class GlassesController {
    * 建立三个文本 container。首次走 createStartUpPageContainer（**只能调一次**），
    * 之后走 rebuildPageContainer。返回 0 表示成功。
    */
-  async createContainers(): Promise<number> {
-    const textObject = this.buildProperties();
+  async createContainers(navigation = false): Promise<number> {
+    const textObject = this.buildProperties(navigation);
+    const imageObject = navigation ? [new ImageContainerProperty({
+      ...NAV_MAP_CONTAINER, xPosition: NAV_MAP_X, yPosition: NAV_MAP_Y,
+      width: NAV_MAP_WIDTH, height: NAV_MAP_HEIGHT,
+    })] : [];
+    const page = { containerTotalNum: textObject.length + imageObject.length, textObject, imageObject };
 
     // SDK 自带的建页校验（zOrderIndex / textColor / menu 三类）。它**不**覆盖内容长度、
     // isEventCapture 数量、containerName 长度与几何越界——那几项由宿主/固件执行，
     // harness 夹具补上了。这里先跑一遍能在本地拦下的，免得白白发一次 BLE 往返。
-    const verdict = validateEvenHubPageContainer({ textObject });
+    const verdict = validateEvenHubPageContainer(page);
     if (!verdict.valid) {
       console.error('[glasses] 建页参数未通过 SDK 校验:', formatEvenHubPageContainerValidationError(verdict));
       this.lastWritten = {};
@@ -377,7 +433,7 @@ export class GlassesController {
       result = await withTimeout(
         'createStartUpPageContainer',
         this.bridge.createStartUpPageContainer(
-          new CreateStartUpPageContainer({ containerTotalNum: LAYOUT.length, textObject }),
+          new CreateStartUpPageContainer(page),
         ) as Promise<number>,
         -1,
       );
@@ -386,13 +442,15 @@ export class GlassesController {
       const ok = await withTimeout(
         'rebuildPageContainer',
         this.bridge.rebuildPageContainer(
-          new RebuildPageContainer({ containerTotalNum: LAYOUT.length, textObject }),
+          new RebuildPageContainer(page),
         ),
         false,
       );
       result = ok ? 0 : -1;
     }
     if (result === 0) {
+      this.navigationLayout = navigation;
+      this.displayedMap = null;
       this.lastWritten = { status: HUD_TEXT.booting, body: BLANK, foot: BLANK };
     } else {
       this.lastWritten = {}; // 建页失败：去重缓存必须清空，否则后续写入会被误判为"无变化"
@@ -403,8 +461,17 @@ export class GlassesController {
   // ---------------------------------------------------------------- 渲染
 
   /** 渲染一帧（120ms 防抖合并；只更新内容有变化的 container）。 */
-  renderFrame(containers: FrameContainers): void {
-    this.pending = { ...containers };
+  renderFrame(containers: FrameContainers, navigation = false): void {
+    this.frame = { containers: { ...containers }, navigation };
+    this.pending = this.frame;
+    this.scheduleFlush();
+  }
+
+  renderNavigationMap(image: string | null): void {
+    if (this.navigationMap === image) return;
+    this.navigationMap = image;
+    if (!this.frame?.navigation) return;
+    this.pending = this.frame;
     this.scheduleFlush();
   }
 
@@ -413,7 +480,7 @@ export class GlassesController {
    * 用于断线时消灭"旧帧撒谎"。
    */
   async pushStatusNow(text: string): Promise<boolean> {
-    if (this.pending) this.pending.status = text;
+    if (this.pending) this.pending.containers.status = text;
     const ok = await withTimeout(
       'textContainerUpgrade(status/watchdog)',
       this.bridge.textContainerUpgrade(
@@ -474,10 +541,14 @@ export class GlassesController {
       while (this.pending) {
         const target = this.pending;
         this.pending = null;
+        if (target.navigation !== this.navigationLayout) {
+          await this.createContainers(target.navigation);
+          if (this.pending && this.pending !== target) continue;
+        }
         for (const def of LAYOUT) {
           // 协议规定三个 key 恒在；此处仍容错 undefined。
           // 空串经 protobuf 零值省略可能到不了固件，用单个空格做"清空"。
-          const raw = target[def.name] ?? '';
+          const raw = target.containers[def.name] ?? '';
           const content = raw === '' ? BLANK : raw;
           if (content === this.lastWritten[def.name]) continue;
           // 串行写，避免 BLE 渲染队列并发
@@ -501,10 +572,25 @@ export class GlassesController {
             console.warn(`[glasses] ${def.name} 写入未确认，已清除去重缓存以便下次重试`);
           }
         }
+        if (!this.pending && target.navigation && this.navigationLayout) await this.flushNavigationImage();
       }
     } finally {
       this.flushing = false;
       if (this.pending) this.scheduleFlush();
     }
+  }
+
+  private async flushNavigationImage(): Promise<void> {
+    const image = this.navigationMap;
+    if (image === this.displayedMap) return;
+    if (!image) this.blankMap ??= g2ImageUrl(NAV_MAP_WIDTH, NAV_MAP_HEIGHT);
+    const data = image ?? this.blankMap;
+    if (!data) return;
+    const png = Uint8Array.from(atob(data.split(',')[1]), byte => byte.charCodeAt(0));
+    if (!isG2Png(png, NAV_MAP_WIDTH, NAV_MAP_HEIGHT)) return;
+    const result = await withTimeout('updateImageRawData(navMap)', this.bridge.updateImageRawData(
+      new ImageRawDataUpdate({ ...NAV_MAP_CONTAINER, imageData: png }),
+    ), null, 2000);
+    if (result !== null && ImageRawDataUpdateResult.isSuccess(result)) this.displayedMap = image;
   }
 }

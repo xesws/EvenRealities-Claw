@@ -10,9 +10,9 @@ import asyncio
 
 import pytest
 
-from lens_gateway.config import AgentConfig, Config, OpenClawConfig
+from lens_gateway.config import AgentConfig, Config, HermesConfig, OpenClawConfig
 from lens_gateway.device import HudDevice
-from lens_gateway.providers import (UNKNOWN_AGENT, AgentInfo, LensAgentClient,
+from lens_gateway.providers import (UNKNOWN_AGENT, AgentInfo, HermesClient, LensAgentClient,
                                     OpenClawClient, agent_is_trusted, build_provider)
 from lens_gateway.session import DeviceSession
 from tests.test_device import Sink, make_config
@@ -41,6 +41,11 @@ class TestFactory:
         cfg = Config(agent=AgentConfig(provider="lens", url="ws://127.0.0.1:9/x"))
         assert build_provider(cfg).__class__ is LensAgentClient
 
+    def test_hermes_provider_selected_by_config(self):
+        cfg = Config(agent=AgentConfig(provider="hermes"),
+                     hermes=HermesConfig(url="http://127.0.0.1:8642"))
+        assert build_provider(cfg).__class__ is HermesClient
+
     def test_unknown_provider_rejected_at_config_time(self):
         """配错 provider 要在构造配置时就炸，而不是等到用户说第一句话。"""
         with pytest.raises(ValueError, match="provider"):
@@ -49,6 +54,7 @@ class TestFactory:
     def test_two_providers_disagree_on_who_owns_style(self):
         """AGENT-LAYER §4.1：自研 agent 自己承担小屏契约，网关不再越权注入。"""
         assert OpenClawClient(OpenClawConfig()).injects_style is True
+        assert HermesClient(HermesConfig()).injects_style is True
         assert LensAgentClient(AgentConfig(provider="lens")).injects_style is False
 
 
@@ -61,6 +67,9 @@ class TestLabelFollowsProvider:
         lens = Config(agent=AgentConfig(provider="lens", agent_label="答",
                                         agent_name="小龙虾"))
         assert (lens.agent_label, lens.agent_name) == ("答", "小龙虾")
+        hermes = Config(agent=AgentConfig(provider="hermes"),
+                        hermes=HermesConfig(agent_label="赫", agent_name="小赫"))
+        assert (hermes.agent_label, hermes.agent_name) == ("赫", "小赫")
 
 
 class TestTrustRule:
@@ -196,9 +205,8 @@ class TestLensDeltaContract:
         async def cb(kind: str, text: str, extra: str) -> None:
             seen.append((kind, text))
 
-        c = LensAgentClient.__new__(LensAgentClient)
+        c = LensAgentClient(AgentConfig())
         c._runs = {"r1": _Run(run_id="r1", session_key="s", callback=cb)}
-        c._session_runs = {}
         return c, seen
 
     @staticmethod

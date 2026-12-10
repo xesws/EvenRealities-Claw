@@ -108,8 +108,8 @@ def summary_fits(budget: PromptBudget, summary: str, transcript: list[str]) -> b
     return REQUEST_OVERHEAD + wire_cost([]) + sum(map(wire_cost, summary_messages(summary, transcript))) <= budget.limit
 
 
-def _fit_tool_results(messages: list[dict], available: int) -> list[dict] | None:
-    reduced = [min((msg, dict(msg, content=TOOL_OMISSION.strip())), key=wire_cost) if msg["role"] == "tool" else msg
+def _fit_tool_results(messages: list[dict], available: int, protected: frozenset[str] = frozenset()) -> list[dict] | None:
+    reduced = [min((msg, dict(msg, content=TOOL_OMISSION.strip())), key=wire_cost) if msg["role"] == "tool" and msg.get("tool_call_id") not in protected else msg
                for msg in messages]
     spare = available - sum(map(wire_cost, reduced))
     if spare < 0:
@@ -140,12 +140,12 @@ def _fit_tool_results(messages: list[dict], available: int) -> list[dict] | None
 
 
 def pack(budget: PromptBudget, system: dict, current: list[dict], schemas: list[dict],
-         snapshot: ConversationContext) -> tuple[list[dict] | None, bool]:
+         snapshot: ConversationContext, *, protected: frozenset[str] = frozenset()) -> tuple[list[dict] | None, bool]:
     """Keep request-critical messages intact and admit the newest whole turns first."""
     available = budget.limit - REQUEST_OVERHEAD - wire_cost(schemas) - wire_cost(system)
     mandatory = sum(map(wire_cost, current))
     if mandatory > available:
-        fitted = _fit_tool_results(current, available)
+        fitted = _fit_tool_results(current, available, protected)
         if fitted is None:
             return None, snapshot.omitted or bool(snapshot.turns or snapshot.summary)
         current = fitted

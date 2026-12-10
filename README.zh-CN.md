@@ -119,23 +119,25 @@ S7  Lens √ Done             | It is 16 degrees and overcast in San Francisco, 
 
 ![四道闸](docs/assets/diagrams/gates.zh.svg)
 
-`lens_agent` 是一个约 900 行的手写 loop，跑在 OpenAI 兼容端点上。它没有建在任何框架上，
-而这是个安全决定，不是审美决定：在这个体量下，「这个 agent 到底能做哪些事」
-是一份人真的读得完的清单。
+`lens_agent` 是一个手写的 agent，跑在 OpenAI 兼容端点上，没有建在任何框架上。
+loop、正则路由和唯一的授权点仍然一次能读完；23 个工具拆成四个小注册表，可以分开审。
 
-它有 **12 个工具**（`now`、`days_until`、`device`、`weather`、`calc`、`currency`、
-`list_show`、`list_add`、`list_remove`、`remind_set`、`remind_list`、`remind_cancel`）
-和 **7 个 skill**（`ask`、`daily`、`weather`、`math`、`list`、`device`、`remind`），后面挡着四道闸：
+默认运行在 `swe` 模式：**23 个工具**、**8 个 skill**。七个快档（`ask`、`daily`、`weather`、
+`math`、`list`、`device`、`remind`）维持窄白名单；`swe` 另有六个工作区文件工具
+（`list_dir`、`glob_files`、`read_file`、`grep_files`、`write_file`、`edit_file`）、
+只读 Git、剪贴板读写和联网搜索/抓取。`LENS_AGENT_MODE=strict` 下，通用问题退回无工具的
+`ask` 档。两种模式后面都挡着四道闸：
 
 | 闸 | 规则 | 为什么它挡得住 |
 |---|---|---|
 | **1** | 能力枚举只有 `READ \| WRITE`，**没有 exec 这一档**。 | 不是「告诉模型不许执行命令」，是根本没有一条能执行命令的代码路径。 |
 | **2** | `route()` 用纯正则选 skill，连同它的工具白名单一起选定。 | 模型从来不挑自己的权限。等它看到系统提示的时候，工具集已经定死了。 |
-| **3** | 写工具在 **import 期**就被绑定到具体文件上。 | 没有任何一个工具带路径参数，所以不存在一个模型能填的参数让它够到别的文件。 |
+| **3** | 每个写工具都被限制在固定资源内。 | 清单与提醒文件在 import 期钉死，且不接受路径参数。文件工具确实接受路径，但每条路径都过 `workspace.py`：四个根目录、符号链接解析、密钥文件黑名单（`.env`、`.ssh`、`*.pem` 等），所以没有一个参数能摸到凭证文件。 |
 | **4** | **每次调用和每次拒绝**各写一行 JSON 到 `~/.lens-agent/audit.jsonl`。 | 一次不留痕迹的拒绝，和一次从没发生过的攻击，是分不出来的。 |
 
-这就是为什么提示注入在这里结构上不成立。注入的那句话落在 **user 轮**里 —— 而 `route()` 早就跑完了。
-skill、工具白名单、延迟预算在那之前就定死了，这句话没有任何东西可改。
+这就是为什么提示注入改不了权限。注入的那句话落在 **user 轮**里 —— 而 `route()` 早就跑完了。
+skill、工具白名单、延迟预算在那之前就定死了，这句话改不了它们。它能做的是使用当前 skill
+已经拥有的工具 —— 在 `swe` 档里包括工作区写文件，所以真正的边界是沙盒，不是提示词。
 这就是「护栏」和「请你不要」的区别。
 
 有一条设计规则是踩了坑之后才写进 [docs/AGENT-LAYER.md](docs/AGENT-LAYER.md) 的：
@@ -219,11 +221,11 @@ docs/       设计、硬件规格、字形表、agent 层、MCP 表面
 
 | 组件 | 行数 |
 |---|---|
-| 网关核心 | 4,403 |
-| `lens_agent` | 2,299 |
+| 网关核心 | 5,211 |
+| `lens_agent` | 3,835 |
 | `lens_mcp` | 401 |
 | 插件与工具链（TS） | 4,510 |
-| **测试** | **6,571** |
+| **测试** | **7,799** |
 
 ---
 

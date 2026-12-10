@@ -12,6 +12,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 
 from lens_agent import policy, skills, tools, web_tools, workspace
+from lens_agent.audit import Audit
 from lens_agent.llm.base import LLMReply, ToolCall
 from lens_agent.loop import AgentLoop, ChatRequest
 from tests.test_agent import FakeLLM
@@ -231,7 +232,7 @@ class TestWebToolsAndSsrf:
         "http://192.168.1.1/",
         "http://100.64.0.1/",
         "http://169.254.169.254/latest/meta-data/",
-        "https://tangyimac-studio.tail300080.ts.net/healthz",
+        "https://private-gateway.tail123456.ts.net/healthz",
     ])
     async def test_validate_public_url_blocks_ssrf(self, bad_url):
         with pytest.raises(PermissionError):
@@ -355,3 +356,54 @@ class TestSweRoutingAndLoop:
         assert out == "完成 5 步检查。"
         assert len(llm.calls) == 6
         assert any(s == "tool" and p["tool"]["label"] == "看目录" for s, p in events)
+
+
+class TestPersonalDispatch:
+    def test_catalog_is_compact_and_independent_of_wording(self, monkeypatch):
+        monkeypatch.setenv("LENS_SANDBOX", "docker")
+        skill = skills.route("早上好", mode="personal")
+        schemas = skill.tool_schemas()
+        assert [s["function"]["name"] for s in schemas] == ["dispatch"]
+        assert len(json.dumps(schemas, ensure_ascii=False).encode()) < 2048
+        assert "write_file" in skill.tools and "clipboard_read" not in skill.tools
+        assert "memory_recall" not in skills.route("", mode="personal", memory_available=False).tools
+        for message in ("写个 TXT 文件", "照刚才商量的办", "两小时后告诉我", "看看 git status"):
+            assert skills.route(message, mode="personal").tool_schemas() == schemas
+
+    async def test_followup_can_inspect_write_and_read_without_changing_profiles(self, sandbox, monkeypatch):
+        monkeypatch.setenv("LENS_AGENT_MODE", "personal")
+        monkeypatch.setenv("LENS_WORKSPACE_WRITE_ROOTS", str(sandbox["repo"]))
+        calls = [
+            {"name": "write_file", "describe": True},
+            {"name": "write_file", "arguments": {"path": "example.txt", "content": "fixture"}},
+            {"name": "read_file", "arguments": {"path": "example.txt"}},
+        ]
+        model = FakeLLM(*(LLMReply(tool_calls=[ToolCall(str(i), "dispatch", json.dumps(call))])
+                          for i, call in enumerate(calls)), LLMReply(text="已保存并回读"))
+        loop = AgentLoop(model, Audit(sandbox["repo"] / "audit.jsonl"))
+        await loop.run(ChatRequest("save", "按刚才说的办"), _noop_emit)
+        assert (sandbox["repo"] / "example.txt").read_text() == "fixture"
+        assert json.loads(model.calls[1][0][-1]["content"])["function"]["name"] == "write_file"
+        assert "fixture" in model.calls[3][0][-1]["content"]
+        assert all(schemas == model.calls[0][1] for _, schemas in model.calls)
+
+    @pytest.mark.parametrize("payload", [
+        {"name": "clipboard_write", "arguments": {"text": "test"}},
+        {"name": "clipboard_read", "describe": True},
+        {"name": "unregistered"},
+        {"name": "write_file", "arguments": {"path": "no.txt"}},
+        {"name": "write_file", "arguments": {"path": "no.txt", "content": 123}},
+        {"name": "write_file", "arguments": {"path": "no.txt", "content": "x", "mode": "oops"}},
+        {"name": "write_file", "arguments": {"path": "no.txt", "content": "x", "force": True}},
+        {"name": "write_file", "arguments": "invalid"},
+    ])
+    async def test_invalid_calls_fail_before_execution(self, payload, sandbox, monkeypatch):
+        monkeypatch.setenv("LENS_AGENT_MODE", "personal")
+        monkeypatch.setenv("LENS_SANDBOX", "docker")
+        path = sandbox["repo"] / "audit.jsonl"
+        model = FakeLLM(LLMReply(tool_calls=[ToolCall("one", "dispatch", json.dumps(payload))]), LLMReply(text="ok"))
+        req = ChatRequest("s", "试试")
+        await AgentLoop(model, Audit(path)).run(req, _noop_emit)
+        assert req.status == "incomplete"
+        assert json.loads(path.read_text())["ok"] is False
+        assert not (sandbox["repo"] / "no.txt").exists()

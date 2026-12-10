@@ -3,10 +3,15 @@
  * 两个屏：配对屏（网关地址 + 6 位配对码）/ 主屏（按住说话、状态行、眼镜画面预览、
  * ●REC、打断/清屏、设置、眼镜连接状态+电量）。
  */
-import { t } from './strings';
+import { lang, t } from './strings';
 import { CANVAS, LAYOUT, LINE_HEIGHT } from './hud';
+import type { NearbyPlace, NavigationChoices, NavigationMap, NavigationRequest, NavigationState } from './types';
+import { JobPanel } from './jobs';
+import type { JobRequest } from './types';
+import { SessionPanel } from './sessions';
+import { NavigationPanel } from './navigation-panel';
 import './style.css';
-import type { FrameContainers, FrameMessage } from './types';
+import type { FrameContainers, FrameMessage, SessionAction, SessionPage } from './types';
 
 export interface UiCallbacks {
   onPairSubmit: (url: string, code: string) => void;
@@ -15,8 +20,12 @@ export interface UiCallbacks {
   onPttCancel: () => void;
   onAbort: () => void;
   onReset: () => void;
+  onJob?: JobRequest;
+  onSessions?: (action: SessionAction, id?: string, offset?: number) => Promise<SessionPage>;
   onSettingsSave: (url: string) => void;
   onRepair: () => void;
+  onNavigationRequest?: (request: NavigationRequest) => boolean;
+  onNavigationImage?: (image: string | null) => void;
 }
 
 /** 从当前页面 origin 自动推导默认网关地址 ws(s)://host/ws。 */
@@ -43,6 +52,7 @@ export class LensUi {
     pvStatus: HTMLElement;
     pvBody: HTMLElement;
     pvFoot: HTMLElement;
+    pvNavMap: HTMLImageElement;
     glassesRow: HTMLElement;
     pttBtn: HTMLButtonElement;
     abortBtn: HTMLButtonElement;
@@ -55,6 +65,12 @@ export class LensUi {
   };
   private pttPressed = false;
   private toastTimer: number | null = null;
+  private places?: HTMLElement;
+  private jobs?: JobPanel;
+  private sessions: SessionPanel | null = null;
+  private navigation?: NavigationPanel;
+  private navImage: string | null = null;
+  private navFrame = false;
 
   constructor(private readonly cb: UiCallbacks) {}
 
@@ -94,10 +110,15 @@ export class LensUi {
             <div class="pv pv-status" data-el="pvStatus"></div>
             <div class="pv pv-body" data-el="pvBody"></div>
             <div class="pv pv-foot" data-el="pvFoot"></div>
+            <img class="pv-nav-map" data-el="pvNavMap" alt="" hidden>
           </div>
         </div>
         <div class="glasses-row" data-el="glassesRow">${t.glassesUnknown}</div>
         <button class="ptt" data-el="pttBtn">${t.ptt}</button>
+        <section class="navigation-panel" data-el="navigationPanel" hidden></section>
+        <section class="session-panel" data-el="sessionPanel" aria-label="${t.currentSession}" hidden></section>
+        <section data-el="placesPanel" hidden></section>
+        <section class="session-panel" data-el="jobPanel" hidden></section>
         <div class="btnrow">
           <button data-el="abortBtn">${t.abort}</button>
           <button data-el="resetBtn">${t.reset}</button>
@@ -137,6 +158,7 @@ export class LensUi {
       pvStatus: pick('pvStatus'),
       pvBody: pick('pvBody'),
       pvFoot: pick('pvFoot'),
+      pvNavMap: pick('pvNavMap'),
       glassesRow: pick('glassesRow'),
       pttBtn: pick('pttBtn'),
       abortBtn: pick('abortBtn'),
@@ -147,11 +169,76 @@ export class LensUi {
       settingsSave: pick('settingsSave'),
       repairBtn: pick('repairBtn'),
     };
+    this.places = pick('placesPanel');
+    if (this.cb.onNavigationRequest) this.navigation = new NavigationPanel(
+      pick('navigationPanel'), this.cb.onNavigationRequest, (image) => {
+        this.navImage = image;
+        this.updateNavPreview();
+        this.cb.onNavigationImage?.(image);
+      },
+    );
+    if (this.cb.onJob) this.jobs = new JobPanel(pick('jobPanel'), this.cb.onJob);
+    if (this.cb.onSessions) {
+      this.sessions = new SessionPanel(pick('sessionPanel'), this.cb.onSessions, () => this.setSessionControls(false));
+    }
 
     this.applyHudGeometry();
     this.bindEvents();
     this.fitPreview();
     window.addEventListener('resize', () => this.fitPreview());
+  }
+
+  showPlaces(items: NearbyPlace[], gatewayUrl: string): void {
+    this.navigation?.showNearby(items);
+    if (!this.places) return;
+    this.places.replaceChildren();
+    this.places.hidden = !items.length;
+    if (!items.length) return;
+    const url = new URL('/maps/nearby', gatewayUrl);
+    url.protocol = url.protocol === 'wss:' ? 'https:' : 'http:';
+    url.searchParams.set('lang', lang);
+    const frame = document.createElement('iframe');
+    frame.title = t.nearbyPlaces;
+    frame.className = 'places-map';
+    frame.onload = () => frame.contentWindow?.postMessage({ type: 'lens.places', items }, url.origin);
+    frame.src = url.href;
+    this.places.append(frame);
+  }
+
+  updateJobs(available: boolean): void {
+    this.jobs?.update(available);
+  }
+
+  setNavigationAvailable(available: boolean): void {
+    this.navigation?.setAvailable(available);
+  }
+
+  showNavigation(state: NavigationState): void {
+    this.navigation?.update(state);
+  }
+
+  showNavigationMap(map: NavigationMap): void {
+    this.navigation?.showMap(map);
+  }
+
+  showNavigationChoices(choices: NavigationChoices): void {
+    this.navigation?.showChoices(choices);
+  }
+
+  private updateNavPreview(): void {
+    const image = this.els.pvNavMap;
+    image.hidden = !this.navFrame || !this.navImage;
+    if (!image.hidden && this.navImage) image.src = this.navImage;
+    else image.removeAttribute('src');
+  }
+
+  setSessionControls(available: boolean): void {
+    this.sessions?.setAvailable(available);
+    this.els.resetBtn.hidden = available;
+  }
+
+  refreshSessions(onlyIfEmpty = false): void {
+    this.sessions?.refresh(onlyIfEmpty);
   }
 
   private bindEvents(): void {
@@ -287,10 +374,11 @@ export class LensUi {
     requestAnimationFrame(() => this.fitPreview());
   }
 
-  showMainScreen(gatewayUrl: string): void {
+  showMainScreen(gatewayUrl: string, simulator = false): void {
     this.els.screenPair.hidden = true;
     this.els.screenMain.hidden = false;
     this.els.settingsUrl.value = gatewayUrl;
+    this.els.settingsBtn.hidden = simulator;
     requestAnimationFrame(() => this.fitPreview());
   }
 
@@ -314,6 +402,10 @@ export class LensUi {
 
   /** 镜像渲染帧：状态行 + 眼镜画面预览 + ●REC。 */
   setFrame(frame: FrameMessage): void {
+    this.navFrame = frame.state === 'NAV';
+    this.els.pvBody.style.width = this.navFrame ? '304px' : '';
+    if (!this.navFrame) this.els.pvBody.style.width = `${LAYOUT.find(c => c.name === 'body')?.w ?? CANVAS.width}px`;
+    this.updateNavPreview();
     this.setPreview(frame.containers);
     this.els.statusText.textContent = frame.containers.status || t.statusIdle;
     this.els.recDot.hidden = !frame.meta?.rec;

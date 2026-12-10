@@ -190,11 +190,6 @@ CUT_MARKS = ("(cut off)", "（未说完）", "could not finish", "答不上来")
 
 
 async def turn(agent: Agent, session_key: str, question: str, *, raw: bool) -> dict:
-    from lens_agent import skills                       # 真路由，纯函数，可本地复算
-    skill = skills.route(question)
-    print(f"  {_c('route ', YELLOW)} {skill.name}"
-          f"  budget {skill.budget_ms/1000:.1f}s"
-          f"  tools: {', '.join(skill.tools) or '—'}")
     res = await agent.ask(session_key, question)
     if res["error"]:
         print(f"  {_c('ERROR ', RED)} {res['error']}")

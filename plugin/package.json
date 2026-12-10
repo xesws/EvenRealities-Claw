@@ -1,7 +1,7 @@
 {
   "name": "openclaw-lens-plugin",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.4",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,12 +11,13 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "simulate": "node node_modules/@evenrealities/evenhub-simulator/bin/index.js http://localhost:5173",
-    "pack": "vite build && evenhub pack app.json dist --sdk-ver 0.0.14 -o openclaw-lens.ehpk",
+    "pack": "vite build && evenhub pack dist/app.json dist --sdk-ver 0.0.14 -o openclaw-lens.ehpk",
     "probe": "node tools/g2probe.mjs"
   },
   "dependencies": {
     "@evenrealities/even_hub_sdk": "^0.0.14",
-    "@evenrealities/pretext": "^0.1.4"
+    "@evenrealities/pretext": "^0.1.4",
+    "fflate": "0.8.2"
   },
   "devDependencies": {
     "@evenrealities/evenhub-cli": "^0.1.14",

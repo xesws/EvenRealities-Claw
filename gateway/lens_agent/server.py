@@ -2,31 +2,33 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hmac
 import json
 import logging
 import os
+import uuid
 from pathlib import Path
 from typing import Any
 
 from aiohttp import WSMsgType, web
 
-from . import skills, tools, workspace
+from . import device_location, jobs, navigation_intent, navigation_provider, places, reminders, skills, tools, workspace
 from .audit import Audit
 from .context import GAP_EN, GAP_ZH, estimate
 from .llm import DeepSeekProvider, MissingApiKey
 from .loop import AgentLoop, ChatRequest
 from .memory_client import MemoryClient
+from .progress import HudProgress
 from .service_logging import configure_logging
 from .sessions import Sessions
 from .storage import secret
-from . import reminders
 from .reminders import ReminderScheduler
 
 log = logging.getLogger(__name__)
 
 PROTOCOL = 1
-VERSION = "0.1.0"
+VERSION = "0.1.4"
 HANDSHAKE_TIMEOUT = 10.0
 
 
@@ -36,10 +38,15 @@ class LensAgentServer:
         if sessions is not None and not token:
             raise ValueError("Persistent conversations require WebSocket authentication")
         self.llm = llm or DeepSeekProvider()
+        self._context_model = (self.llm.name, self.llm.model, getattr(self.llm, "base_url", ""))
+        self._context_limit = getattr(self.llm, "context_limit", None)
+        self.job_token = secret("LENS_JOB_TOKEN")
         self.token = token
         self.sessions = sessions
         self.memory = memory
         self.loop = AgentLoop(self.llm, audit, memory)
+        self._location_waiters: dict[tuple[web.WebSocketResponse, str], asyncio.Future] = {}
+        self._navigation_waiters: dict[tuple[web.WebSocketResponse, str], asyncio.Future] = {}
         self._chat_lock = asyncio.Lock()
         self._run_owners: dict[str, web.WebSocketResponse] = {}
         self._run_conversations: dict[str, str] = {}
@@ -65,6 +72,8 @@ class LensAgentServer:
         app = web.Application()
         app.router.add_get("/", self.handle_ws)
         app.router.add_get("/healthz", self.handle_health)
+        if self.job_token and self.sessions:
+            app.router.add_post("/internal/jobs", self.handle_job_worker)
         app.on_cleanup.append(self._on_cleanup)
         if self.sessions is not None and self.memory is not None:
             app.cleanup_ctx.append(self._sync_memory)
@@ -112,6 +121,10 @@ class LensAgentServer:
             "agent": tools._t("小龙虾", "Lens"),
             "version": VERSION,
             "sessions": self.sessions is not None,
+            "backgroundJobs": bool(self.sessions and self.job_token),
+            "navigation": bool(self.token),
+            "deviceSessions": self.sessions is not None,
+            "hudProgress": self.sessions is not None,
             "model": self.llm.model,
             # 真模型答的就是 production。替身不会走到这个文件里 —— 它是另一个进程。
             "production": True,
@@ -132,6 +145,8 @@ class LensAgentServer:
         ws = web.WebSocketResponse(heartbeat=20)
         await ws.prepare(req)
         shook = False
+        gateway_client = False
+        navigation_tasks: set[asyncio.Task] = set()
         try:
             async for msg in ws:
                 if msg.type != WSMsgType.TEXT:
@@ -153,6 +168,7 @@ class LensAgentServer:
                 try:
                     if method == "connect":
                         shook = True
+                        gateway_client = bool(self.token and str(params.get("client", "")).startswith("lens-gateway/"))
                         if ws not in self._conns and (
                             self.sessions is None or str(params.get("client", "")).startswith("lens-gateway/")
                         ):
@@ -166,8 +182,30 @@ class LensAgentServer:
                                 self.reminders.schedule(str(row.get("session") or "default"), row)
                     elif not shook:
                         await self._err(ws, req_id, "not_connected", "请先 connect")
+                    elif method == "job.device" and self.job_token and self.sessions:
+                        await self._on_job_device(ws, req_id, params)
+                    elif method == "device.location_result":
+                        rid = params.get("requestId")
+                        waiter = self._location_waiters.get((ws, rid)) if isinstance(rid, str) else None
+                        if waiter is not None and not waiter.done():
+                            waiter.set_result(device_location.coordinates(params.get("location")))
+                        await self._res(ws, req_id, {})
+                    elif method == "device.navigation_result" and gateway_client:
+                        rid = params.get("requestId")
+                        waiter = self._navigation_waiters.get((ws, rid)) if isinstance(rid, str) else None
+                        if waiter is not None and not waiter.done():
+                            waiter.set_result({"ok": params.get("ok") is True,
+                                               "message": str(params.get("message") or "")[:400]})
+                        await self._res(ws, req_id, {})
+                    elif method in ("navigation.compute", "navigation.map", "navigation.resolve") and gateway_client:
+                        if len(navigation_tasks) >= 8:
+                            await self._err(ws, req_id, "busy", "Navigation provider is busy")
+                            continue
+                        task = asyncio.create_task(self._serve_navigation(ws, req_id, method, params))
+                        navigation_tasks.add(task)
+                        task.add_done_callback(navigation_tasks.discard)
                     elif method == "chat.send":
-                        await self._on_send(ws, req_id, params)
+                        await self._on_send(ws, req_id, params, gateway_client=gateway_client)
                     elif method == "chat.abort":
                         await self._on_abort(ws, req_id, params)
                     elif isinstance(method, str) and method.startswith("session.") and self.sessions is not None:
@@ -178,6 +216,9 @@ class LensAgentServer:
                     log.warning("RPC failure: %s", type(exc).__name__)
                     await self._err(ws, req_id, "internal", type(exc).__name__)
         finally:
+            for task in navigation_tasks:
+                task.cancel()
+            await asyncio.gather(*navigation_tasks, return_exceptions=True)
             # 连接没了，还在跑的那一轮已经没人接收事件了。不取消的话它会继续
             # 烧 token，而且 `_runs[session_key]` 会一直是"未完成"状态 ——
             # 网关重连后的第一句话会被自己的 busy 判据拒掉。
@@ -194,6 +235,33 @@ class LensAgentServer:
             # 断连期间到点的那些由 `restore` 按宽限期补发。
             await ws.close()
         return ws
+
+    async def _serve_navigation(self, ws: web.WebSocketResponse, req_id: str, method: str, params: dict) -> None:
+        try:
+            if method == "navigation.resolve":
+                query = params.get("query")
+                if not isinstance(query, str) or not 1 <= len(query.strip()) <= 250:
+                    raise ValueError
+                origin = device_location.coordinates(params.get("origin"))
+                result = {"items": await navigation_provider.find_destinations(query.strip(), origin)}
+            else:
+                origin = device_location.coordinates(params.get("origin"))
+                if origin is None:
+                    raise ValueError
+                if method == "navigation.compute":
+                    destination, mode = params.get("destination"), params.get("mode")
+                    if not isinstance(destination, dict) or mode not in ("walk", "bicycle"):
+                        raise ValueError
+                    result = await navigation_provider.compute_route(origin, destination, mode)
+                else:
+                    zoom = params.get("zoom")
+                    if type(zoom) is not int or not 13 <= zoom <= 18:
+                        raise ValueError
+                    result = await navigation_provider.map_viewport(origin, zoom)
+            await self._res(ws, req_id, result)
+        except Exception as exc:
+            log.info("Navigation provider %s failed: %s", method, type(exc).__name__)
+            await self._err(ws, req_id, "navigation_unavailable", "Could not load navigation data")
 
     async def _notify(self, session_key: str, text: str) -> None:
         """提醒到点。**这是唯一一条不属于任何 run 的事件。**
@@ -214,8 +282,67 @@ class LensAgentServer:
 
     # ---------------- 方法 ----------------
 
+    async def _job_changed(self, device: str) -> None:
+        await asyncio.gather(*(self._send(ws, {"type": "event", "event": "jobs.changed",
+                                               "payload": {"sessionKey": device}})
+                               for ws in tuple(self._conns)), return_exceptions=True)
+
+    async def handle_job_worker(self, req: web.Request) -> web.Response:
+        if req.headers.get("Origin") or not hmac.compare_digest(
+                req.headers.get("Authorization", "").encode(), f"Bearer {self.job_token}".encode()):
+            raise web.HTTPUnauthorized()
+        try:
+            data = await req.json()
+            if not isinstance(data, dict):
+                raise ValueError
+            result = await self.sessions.run(jobs.worker, self.sessions, data)
+        except (ValueError, TypeError):
+            raise web.HTTPBadRequest()
+        if device := result.pop("device", None):
+            await self._job_changed(device)
+        return web.json_response(result)
+
+    async def _on_job_device(self, ws, req_id, params):
+        device = params.get("sessionKey")
+        action, jid, offset = params.get("action"), params.get("id", ""), params.get("offset", 0)
+        if not isinstance(device, str) or not isinstance(jid, str) or type(offset) is not int or not 0 <= offset <= 32 * 1024 * 1024:
+            await self._err(ws, req_id, "bad_params", "Invalid job request")
+            return
+        try:
+            if action == "summary":
+                result = await self.sessions.run(jobs.summary, self.sessions, device)
+            elif action == "list":
+                result = await self.sessions.run(jobs.snapshot, self.sessions, device, offset)
+            elif action == "notified":
+                result = await self.sessions.run(jobs.notified, self.sessions, device, jid)
+            elif action in ("open", "artifact"):
+                result = await self.sessions.run(jobs.detail, self.sessions, device, jid, action == "open")
+                if action == "open" and result["status"] in jobs.TERMINAL:
+                    await self._job_changed(device)
+                if action == "artifact":
+                    if not result["delivered"]:
+                        raise ValueError
+                    path = Path(os.environ["LENS_JOB_DELIVERIES"]) / result["id"] / "delivery.zip"
+                    with path.open("rb") as file:
+                        file.seek(offset)
+                        chunk = file.read(65536)
+                        result = {"bytes": base64.b64encode(chunk).decode(), "more": bool(file.read(1))}
+            else:
+                raise ValueError
+        except (ValueError, OSError):
+            await self._err(ws, req_id, "job_unavailable", "Job unavailable for this device")
+            return
+        await self._res(ws, req_id, result)
+
     async def _on_session(self, ws, req_id: str, action: str, params: dict) -> None:
         device = str(params.get("sessionKey") or "default")[:200]
+        if action == "device":
+            await self._on_device_session(ws, req_id, device, params)
+            return
+        if action == "hud":
+            summary = await self.sessions.run(self.sessions.active_hud, device)
+            await self._res(ws, req_id, {"progress": self._hud(summary).to_wire()})
+            return
         cid = str(params.get("id") or "")
         value = str(params.get("text") or "")
         try:
@@ -235,10 +362,47 @@ class LensAgentServer:
             except ValueError as exc:
                 await self._err(ws, req_id, "bad_params", str(exc))
                 return
+            if action == "new":
+                result["progress"] = self._hud((0, None)).to_wire()
         await self._res(ws, req_id, result)
 
-    async def _on_send(self, ws: web.WebSocketResponse, req_id: str,
-                       params: dict) -> None:
+    async def _on_device_session(self, ws, req_id: str, device: str, params: dict) -> None:
+        action, cid, offset = params.get("action"), params.get("id", ""), params.get("offset", 0)
+        if (action not in ("list", "new", "resume", "end") or not isinstance(cid, str)
+                or len(cid) > 64 or type(offset) is not int or not 0 <= offset <= 1_000_000):
+            await self._err(ws, req_id, "bad_params", "Invalid device conversation action")
+            return
+        async with self._chat_lock:
+            if (action != "list" and device in self._runs
+                    or action == "resume" and cid in self._run_conversations.values()):
+                await self._err(ws, req_id, "busy", "Device has an active turn")
+                return
+            try:
+                result = await self.sessions.run(self.sessions.manage_device, action, device, cid,
+                                                 offset if action == "list" else 0)
+            except ValueError:
+                await self._err(ws, req_id, "session_unavailable", "Conversation unavailable for this device")
+                return
+            if action != "list":
+                summary = await self.sessions.run(self.sessions.active_hud, device)
+                result["progress"] = self._hud(summary).to_wire()
+        await self._res(ws, req_id, result)
+
+    def _hud(self, summary: tuple[int, dict | None], *, starting: bool = False) -> HudProgress:
+        count, previous = summary
+        saved = HudProgress.from_wire(previous.get("progress")) if previous else None
+        compatible = (saved is not None and tuple(previous.get("model", ())) == self._context_model
+                      and saved.context_limit == self._context_limit)
+        return HudProgress(
+            turn=count + int(starting),
+            model_round=saved.model_round if saved is not None and not starting else 0,
+            context_tokens=saved.context_tokens if compatible else None,
+            context_limit=self._context_limit,
+            fresh=bool(compatible and saved.fresh and not starting),
+        )
+
+    async def _on_send(self, ws: web.WebSocketResponse, req_id: str, params: dict, *,
+                       gateway_client: bool = False) -> None:
         session_key = str(params.get("sessionKey") or "default")[:200]
         message = str(params.get("message") or "").strip()
         if not message or len(message) > 12000:
@@ -253,7 +417,8 @@ class LensAgentServer:
         if not isinstance(device_state, dict):
             device_state = None
         chat = ChatRequest(session_key=session_key, message=message,
-                           budget_ms=budget_ms, device_state=device_state)
+                           budget_ms=budget_ms, device_state=device_state, can_locate=params.get("phoneLocation") is True,
+                           can_navigate=gateway_client and params.get("navigation") is True)
         async with self._chat_lock:
             if session_key in self._runs:
                 await self._err(ws, req_id, "busy", "该会话上一轮还在跑")
@@ -263,6 +428,8 @@ class LensAgentServer:
                 if chat.conversation_id in self._run_conversations.values():
                     await self._err(ws, req_id, "busy", "该会话上一轮还在跑")
                     return
+                summary = await self.sessions.run(self.sessions.hud_summary, chat.conversation_id)
+                chat.hud = self._hud(summary, starting=True)
                 self._run_conversations[session_key] = chat.conversation_id
             if ws in self._conns:
                 self._session_ws[session_key] = ws
@@ -281,10 +448,11 @@ class LensAgentServer:
         if self.sessions is None:
             return True
         try:
+            hud = {"model": self._context_model, "progress": chat.hud.to_wire()} if chat.hud else None
             compact = chat.context_omitted or (chat.context_estimate > 0 and
                       chat.context_estimate + estimate(answer) >= self.loop.context_budget.trigger)
             await self.sessions.run(self.sessions.record, chat.conversation_id, chat.run_id,
-                                    chat.message, answer, status, chat.extract, compact)
+                                    chat.message, answer, status, chat.extract, hud, compact)
         except Exception as exc:
             log.warning("Turn %s save failed: %s", chat.run_id, type(exc).__name__)
             return False
@@ -313,7 +481,35 @@ class LensAgentServer:
             if chat.session_key in self._aborted:
                 # 打断之后一个字都不该再上屏（对齐 v3 的 runId 僵尸语义）
                 raise asyncio.CancelledError
-            await self._event(ws, {"runId": chat.run_id, "state": state, **payload})
+            await self._event(ws, {"runId": chat.run_id, "sessionKey": chat.session_key,
+                                   "state": state, **payload})
+
+        async def locate() -> device_location.Coordinates | None:
+            if not chat.can_locate:
+                return None
+            rid = uuid.uuid4().hex
+            future = asyncio.get_running_loop().create_future()
+            self._location_waiters[ws, rid] = future
+            try:
+                await emit("location_request", {"requestId": rid})
+                return await asyncio.wait_for(future, 3.3)
+            except TimeoutError:
+                return None
+            finally:
+                self._location_waiters.pop((ws, rid), None)
+
+        async def request_navigation(action: dict) -> dict:
+            rid = uuid.uuid4().hex
+            future = asyncio.get_running_loop().create_future()
+            self._navigation_waiters[ws, rid] = future
+            try:
+                await emit("navigation_request", {"requestId": rid, "request": action})
+                return await asyncio.wait_for(future, 4.7)
+            finally:
+                self._navigation_waiters.pop((ws, rid), None)
+
+        async def publish(data):
+            await emit("places", data)
 
         started = asyncio.get_running_loop().time()
         first_delta = False
@@ -327,33 +523,48 @@ class LensAgentServer:
             await emit(state, payload)
 
         try:
+            if chat.hud is not None:
+                await emit("progress", {"phase": "accepted", "progress": chat.hud.to_wire()})
             if self.sessions is not None and chat.conversation_id is not None:
                 chat.context = await self.sessions.run(self.sessions.context, chat.conversation_id,
                                                        chat.message, self.loop.context_budget)
                 log.info("run %s context_load_ms=%.1f raw_turns=%d has_summary=%s", chat.run_id,
                          (asyncio.get_running_loop().time() - started) * 1000,
                          len(chat.context.turns), bool(chat.context.summary))
-            text = await self.loop.run(chat, self._wrap(chat, measured_emit))
+            binding = jobs.JobContext(self.sessions, chat.session_key, chat.conversation_id, chat.hud.turn,
+                                      chat.run_id, self._job_changed) if self.job_token and chat.conversation_id and chat.hud else None
+            location_token = device_location.TURN.set(device_location.LocationTurn(locate))
+            places_turn = places.PlacesTurn(publish)
+            places_token = places.TURN.set(places_turn)
+            navigation_token = navigation_intent.REQUEST.set(request_navigation if chat.can_navigate else None)
+            token = jobs.CONTEXT.set(binding)
+            try:
+                text = await self.loop.run(chat, self._wrap(chat, measured_emit))
+            finally:
+                jobs.CONTEXT.reset(token)
+                places.TURN.reset(places_token)
+                navigation_intent.REQUEST.reset(navigation_token)
+                device_location.TURN.reset(location_token)
             saved = await self._save_turn(chat, text, chat.status)
+            if places_turn.hud:
+                text = places_turn.hud + "\n" + text
             if chat.context_omitted:
                 text += tools._t(GAP_ZH, GAP_EN)
             if not saved:
                 text += tools._t("（会话未保存）", " (Turn not saved.)")
             if chat.session_key not in self._aborted:
-                await self._event(ws, {
-                    "runId": chat.run_id, "state": "final", "saved": saved,
+                await emit("final", {
+                    "saved": saved,
                     "message": {"content": [{"type": "text", "text": text}]}})
         except asyncio.CancelledError:
             log.info("run %s 已被打断", chat.run_id)
             await self._save_turn(chat, "", "aborted")
         except MissingApiKey as exc:
-            await self._event(ws, {"runId": chat.run_id, "state": "error",
-                                   "errorMessage": str(exc)})
+            await emit("error", {"errorMessage": str(exc)})
         except Exception as exc:
             log.warning("run %s failed: %s", chat.run_id, type(exc).__name__)
             await self._save_turn(chat, "", "incomplete")
-            await self._event(ws, {"runId": chat.run_id, "state": "error",
-                                   "errorMessage": type(exc).__name__})
+            await emit("error", {"errorMessage": type(exc).__name__})
 
     def _wrap(self, chat: ChatRequest, emit):
         """把 loop 的 (state, payload) 翻译成协议帧形状。"""

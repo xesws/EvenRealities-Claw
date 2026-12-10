@@ -30,12 +30,32 @@ from collections import deque
 from dataclasses import dataclass, replace
 from typing import Awaitable, Callable
 
+from lens_agent.progress import HudProgress
+
 from ..config import Config
 from ..formatting import DEFAULT_LAYOUT, Box, Layout, Paginator, glyph_set
+from ..formatting.metrics import text_width
 
 log = logging.getLogger(__name__)
 
 SendFunc = Callable[[dict], Awaitable[None]]
+
+_FOOT_STATES = {
+    "S2": ("listening", "REC"), "S3": ("transcribing", "ASR"),
+    "S4": ("thinking", "THK"), "S5": ("tool", "EXE"),
+    "S6": ("answering", "OUT"), "S8": ("error", "ERR"),
+}
+
+
+def _token_label(tokens: int | None) -> str:
+    if tokens is None:
+        return "--"
+    unit, suffix = (1_048_576, "M") if tokens >= 1_048_576 else (1024, "k")
+    tenths = (tokens * 10 + unit // 2) // unit
+    if tenths == 0:
+        return "<0.1k"
+    whole, decimal = divmod(tenths, 10)
+    return f"{whole}.{decimal}{suffix}" if decimal else f"{whole}{suffix}"
 
 #: HUD 状态 → (语义字形名, 中文词)。字形本身由 GlyphSet 决定 ——
 #: 真机字库外的字形已经在 `formatting.glyphs` 的 import 期校验中被挡掉了。
@@ -194,6 +214,10 @@ class HudDevice:
         self.state = "S0"
         self.seq = 0
         self.current_frame: dict = {}
+        self.progress: HudProgress | None = None
+        self.navigation_hint: tuple[str, str, str] | None = None
+        self.job_groups: dict = {}
+        self._page_footer = ""
 
         #: 由语音层维护，只影响 `meta.rec`（手机端的 ●REC 指示）。
         #: 放在这里而不是让 `_build` 反向读语音层的私有字段，是 A/B 分层的关键一刀。
@@ -351,6 +375,50 @@ class HudDevice:
         tag = f'{self.glyphs["battery_low"]}{self._battery_pending}%'
         return f"{foot} {tag}".strip()
 
+    def _footer(self, state: str, page: str) -> str:
+        if state == "NAV":
+            return page
+        tail = self._with_battery(page)
+        progress = self.progress
+        badges = []
+        compact = []
+        for status, label in (("running", "RUN"), ("complete", "OK"), ("queued", "Q"), ("failed", "ERR")):
+            group = self.job_groups.get(status)
+            if group:
+                count = min(group["count"], 999)
+                turn = min(group["turn"], 9999)
+                badges.append(f"[{count}]T{turn}-{label}")
+                compact.append(f"{count}{label}")
+        if badges:
+            suffix = " ".join(badges + ([tail] if tail else []))
+            tail = suffix if text_width(suffix) <= self.layout.foot.inner_width else " ".join([*compact, tail]).strip()
+        if progress is None:
+            return tail
+        glyph, label = _FOOT_STATES.get(state, ("idle", "IDL"))
+        phase = self.glyphs[glyph] + label
+        turn = str(progress.turn) if progress.turn <= 9999 else "9999+"
+        step = str(progress.model_round) if progress.model_round else "--"
+        if progress.model_round > 99:
+            step = "99+"
+        marker = "*" if progress.context_tokens is not None and not progress.fresh else ""
+        usage = f"CTX{marker} {_token_label(progress.context_tokens)}/{_token_label(progress.context_limit)}"
+        counters = f"T{turn} R{step}"
+        for prefix in (f"{usage} {counters} {phase}", f"{counters} {phase}", phase):
+            line = f"{prefix}  {tail}" if tail else prefix
+            if text_width(line) <= self.layout.foot.inner_width:
+                return line
+        return tail
+
+    def refresh_progress(self) -> None:
+        """Refresh only the footer, keeping the current display lease and timers."""
+        containers = self.current_frame["containers"]
+        foot = self._footer(self.state, self._page_footer)
+        if containers["foot"] == foot:
+            return
+        self.seq += 1
+        frame = {**self.current_frame, "seq": self.seq, "containers": {**containers, "foot": foot}}
+        self._publish(frame, urgent=False)
+
     # ---------------------------------------------------------------- 帧发送
 
     def _build(self, state: str, status: str, body: str, foot: str, **meta) -> dict:
@@ -375,8 +443,11 @@ class HudDevice:
         urgent = urgent or state != self.state
         self.state = state
         self.last_active = time.monotonic()
-        foot = self._with_battery(foot)
-        frame = self._build(state, status, body, foot, **meta)
+        self._page_footer = foot
+        frame = self._build(state, status, body, self._footer(state, foot), **meta)
+        self._publish(frame, urgent=urgent)
+
+    def _publish(self, frame: dict, *, urgent: bool) -> None:
         self.current_frame = frame
         if self._send is None:
             return
@@ -419,8 +490,16 @@ class HudDevice:
         except Exception:
             log.debug("send failed (client gone)")
 
+    def show_navigation(self, hint: tuple[str, str, str] | None) -> None:
+        self.navigation_hint = hint
+        if self.state in ("S0", "NAV", EXTERNAL_STATE):
+            self.emit_idle(urgent=True)
+
     def emit_idle(self, urgent: bool = False) -> None:
         self.cancel_timer()
+        if self.navigation_hint is not None:
+            self.emit("NAV", *self.navigation_hint, urgent=urgent)
+            return
         self.emit("S0", self.glyphs["idle"], "", "", urgent=urgent)
 
     # ---------------------------------------------------------------- 计时器
@@ -435,7 +514,7 @@ class HudDevice:
         self._timer_task = asyncio.ensure_future(coro_factory())
 
     async def idle_after(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
+        await asyncio.sleep(min(seconds, 3) if self.navigation_hint is not None else seconds)
         self.emit_idle()
 
     # ---------------------------------------------------------------- 翻页
@@ -471,6 +550,8 @@ class HudDevice:
 
     def acquire_lease(self, holder: str, ttl_ms: int) -> Lease:
         """取得写屏租约。同一 holder 再次申请 = 续租；被别人持有则抛 `LeaseHeld`。"""
+        if self.navigation_hint is not None:
+            raise LeaseHeld("navigation", 0)
         ttl_ms = max(100, min(int(ttl_ms), 600_000))
         now = time.monotonic()
         cur = self._lease

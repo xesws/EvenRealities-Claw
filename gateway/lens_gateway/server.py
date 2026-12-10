@@ -11,8 +11,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import json
 import logging
+import re
 import secrets
 import time
 from pathlib import Path
@@ -20,7 +22,9 @@ from pathlib import Path
 import jwt as pyjwt
 from aiohttp import WSMsgType, web
 
-from .asr import AsrEngine
+from lens_agent.progress import HudProgress
+
+from .asr import AsrEngine, build_asr_engine
 from .auth import AuthStore
 from .config import STATE_DIR, Config, control_secret, jwt_secret
 from .control import ControlPlane
@@ -36,7 +40,7 @@ class LensServer:
         self.cfg = cfg
         self.auth = AuthStore(STATE_DIR, jwt_secret())
         self.control_secret = control_secret()
-        self.asr = AsrEngine(cfg.asr)
+        self.asr = build_asr_engine(cfg.asr)
         self.agent: AgentProvider = build_provider(cfg)
         # 提醒到点：agent 那头发一条不属于任何 run 的事件，网关负责把它显示出来。
         # **屏幕归网关**，所以响铃这一步必须落在这里，而不是让 agent 反过来打控制面。
@@ -44,11 +48,46 @@ class LensServer:
         # 第三方 OpenClaw 网关没有，不该为它加一个恒为 None 的字段。
         if hasattr(self.agent, "on_notify"):
             self.agent.on_notify = self._on_agent_notify
+        if hasattr(self.agent, "on_location"):
+            self.agent.on_location = self._on_location
+            self.agent.on_places = self._on_places
+            self.agent.on_navigation = self._on_navigation
+        if hasattr(self.agent, "on_jobs_changed"):
+            self.agent.on_jobs_changed = self._on_jobs_changed
+        if hasattr(self.agent, "on_progress"):
+            self.agent.on_progress = self._on_agent_progress
         self.sessions: dict[str, DeviceSession] = {}      # deviceId -> 常驻会话
         self.active_ws: dict[str, web.WebSocketResponse] = {}  # deviceId -> 当前连接
         self._sweeper: asyncio.Task | None = None
 
     # ---------- app ----------
+
+    async def _on_location(self, session_key: str):
+        device = self.sessions.get(session_key.removeprefix("lens:"))
+        if device and device.session_key == session_key:
+            return await device.request_location()
+        return None
+
+    async def _on_places(self, session_key: str, items: list):
+        device = self.sessions.get(session_key.removeprefix("lens:"))
+        if device and device.session_key == session_key:
+            await device.show_places(items)
+
+    async def _on_navigation(self, session_key: str, request: dict) -> dict:
+        device = self.sessions.get(session_key.removeprefix("lens:"))
+        if device and device.session_key == session_key:
+            return await device.request_navigation(request)
+        return {"ok": False, "message": "Navigation is unavailable on this device."}
+
+    def _on_jobs_changed(self, session_key: str) -> None:
+        session = self.sessions.get(session_key.removeprefix("lens:"))
+        if session and session.session_key == session_key:
+            session.jobs_changed.set()
+
+    def _on_agent_progress(self, session_key: str, progress: HudProgress, phase: str) -> None:
+        session = self.sessions.get(session_key.removeprefix("lens:"))
+        if session is not None and session.session_key == session_key:
+            session.voice.on_agent_progress(progress, phase)
 
     async def _on_agent_notify(self, session_key: str, text: str) -> None:
         """一条提醒到点了，把它写到那副眼镜上。
@@ -106,6 +145,10 @@ class LensServer:
     def build_app(self) -> web.Application:
         app = web.Application()
         app.router.add_get("/ws", self.handle_ws)
+        if self.cfg.simulator_port and self.cfg.simulator_origin and self.cfg.simulator_user:
+            app.router.add_get("/simulator/status", self.remote_simulator_status)
+            app.router.add_get("/simulator/ws", self.remote_simulator_ws)
+        self._map_routes(app)
         app.router.add_get("/healthz", self.handle_health)
         app.router.add_post("/admin/pair-code", self.handle_admin_pair_code)
         app.router.add_get("/admin/devices", self.handle_admin_devices)
@@ -119,12 +162,62 @@ class LensServer:
             app.router.add_get("/", _to_plugin)
             app.router.add_get("/plugin", _to_plugin)
             app.router.add_get("/plugin/", self._index(dist))
+            if self.cfg.simulator_port:
+                app.cleanup_ctx.append(self._serve_local_simulator(dist))
+                app.router.add_get("/plugin/harness/harness.html", self._simulator_entry(dist))
             app.router.add_static("/plugin", dist, show_index=False)
             log.info("serving plugin from %s", dist)
         else:
             log.warning("plugin dist not found — /plugin/ disabled (先构建 plugin)")
         app.on_startup.append(self._on_startup)
         app.on_cleanup.append(self._on_cleanup)
+        return app
+
+    def _simulator_entry(self, dist: Path):
+        async def handler(req: web.Request) -> web.StreamResponse:
+            if req.query.get("mode") != "pair" and req.host in (
+                f"127.0.0.1:{self.cfg.port}", f"localhost:{self.cfg.port}"
+            ):
+                url = f"http://127.0.0.1:{self.cfg.simulator_port}{req.rel_url}"
+                raise web.HTTPFound(url)
+            return web.FileResponse(dist / "harness" / "harness.html")
+
+        return handler
+
+    def _serve_local_simulator(self, dist: Path):
+        async def lifespan(_app: web.Application):
+            simulator = self.build_simulator_app(dist)
+            runner = web.AppRunner(simulator, access_log=None, shutdown_timeout=2)
+            await runner.setup()
+            try:
+                await web.TCPSite(runner, "127.0.0.1", self.cfg.simulator_port).start()
+                log.info("browser simulator listening on 127.0.0.1:%s", self.cfg.simulator_port)
+                yield
+            finally:
+                await runner.cleanup()
+
+        return lifespan
+
+    @staticmethod
+    def _map_routes(app):
+        async def page(_req):
+            return web.FileResponse(Path(__file__).with_name("places_map.html"))
+        async def config(_req):
+            return web.json_response({"browserKey": os.getenv("LENS_GOOGLE_MAPS_BROWSER_KEY", ""),
+                                      "mapId": os.getenv("LENS_GOOGLE_MAP_ID", "DEMO_MAP_ID")})
+        app.router.add_get("/maps/nearby", page)
+        app.router.add_get("/maps/config", config)
+
+    def build_simulator_app(self, dist: Path) -> web.Application:
+        app = web.Application()
+        self._map_routes(app)
+
+        async def status(_req: web.Request) -> web.Response:
+            return web.json_response({"direct": True, "socketPath": "/ws", "pairingPort": self.cfg.port})
+
+        app.router.add_get("/simulator/status", status)
+        app.router.add_get("/ws", self.handle_simulator_ws)
+        app.router.add_static("/plugin", dist, show_index=False)
         return app
 
     @staticmethod
@@ -140,6 +233,8 @@ class LensServer:
     async def _on_cleanup(self, _app) -> None:
         if self._sweeper and not self._sweeper.done():
             self._sweeper.cancel()
+        await asyncio.gather(*(session.navigation.stop() for session in self.sessions.values()
+                               if session.navigation is not None), return_exceptions=True)
 
     async def _warmup(self) -> None:
         try:
@@ -159,6 +254,7 @@ class LensServer:
         return web.json_response({
             "ok": True,
             "asr_ready": self.asr.ready,
+            "asr_backend": self.cfg.asr.backend,
             "openclaw": self.agent.connected.is_set(),
             "agent": {"connected": self.agent.connected.is_set(), **self.agent.info().as_dict()},
             "devices": len(self.auth.list_devices()),
@@ -217,6 +313,50 @@ class LensServer:
             await ws.close()
             return ws
 
+        return await self._serve_device(ws, device_id, paired_text=req.query.get("input") == "text",
+                                        navigation_preview=self.cfg.navigation_preview and req.query.get("navigation") == "1")
+
+    def _require_simulator_owner(self, req: web.Request, *, websocket: bool) -> None:
+        # Serve strips client-supplied identity headers. Trust it only on a loopback-only gateway.
+        origin = self.cfg.simulator_origin
+        if (self.cfg.host not in ("127.0.0.1", "::1")
+                or req.remote not in ("127.0.0.1", "::1")
+                or not self.cfg.simulator_user
+                or origin != f"https://{req.host}"
+                or req.headers.get("Tailscale-User-Login") != self.cfg.simulator_user
+                or (websocket and req.headers.get("Origin") != origin)):
+            raise web.HTTPForbidden()
+
+    async def remote_simulator_status(self, req: web.Request) -> web.Response:
+        self._require_simulator_owner(req, websocket=False)
+        return web.json_response({"direct": True, "socketPath": "/simulator/ws"},
+                                 headers={"Cache-Control": "no-store"})
+
+    async def remote_simulator_ws(self, req: web.Request) -> web.WebSocketResponse:
+        self._require_simulator_owner(req, websocket=True)
+        return await self._open_simulator(req, "sim_remote_")
+
+    async def handle_simulator_ws(self, req: web.Request) -> web.WebSocketResponse:
+        authority = f"127.0.0.1:{self.cfg.simulator_port}"
+        if req.host != authority or req.headers.get("Origin") != f"http://{authority}":
+            raise web.HTTPForbidden()
+        if any(name in req.headers for name in ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host",
+                                                "X-Forwarded-Proto", "Tailscale-User-Login")):
+            raise web.HTTPForbidden()
+        return await self._open_simulator(req, "sim_")
+
+    async def _open_simulator(self, req: web.Request, prefix: str) -> web.WebSocketResponse:
+        browser_id = req.query.get("id", "")
+        if not re.fullmatch(r"[a-f0-9]{32}", browser_id):
+            raise web.HTTPBadRequest(text="Invalid simulator ID")
+        ws = web.WebSocketResponse(heartbeat=30)
+        await ws.prepare(req)
+        return await self._serve_device(ws, prefix + browser_id, simulator=True,
+                                        navigation_preview=req.query.get("navigation") == "1")
+
+    async def _serve_device(self, ws: web.WebSocketResponse, device_id: str, *,
+                            simulator: bool = False, paired_text: bool = False,
+                            navigation_preview: bool = False) -> web.WebSocketResponse:
         # 单设备单连接（R6）：新连接挤掉旧连接
         old = self.active_ws.pop(device_id, None)
         if old is not None and not old.closed:
@@ -232,15 +372,31 @@ class LensServer:
             if not ws.closed:
                 await ws.send_str(json.dumps(obj, ensure_ascii=False))
 
+        session.navigation_enabled = navigation_preview and getattr(self.agent, "supports_navigation", False)
+        if session.navigation is not None:
+            if not session.navigation_enabled:
+                await session.navigation.stop()
+            elif session.navigation.active:
+                await session.navigation.detach()
         resume = session.attach(send_json)
-        access, exp = self.auth.issue_access(device_id)
-        await send_json({"type": "hello_ok", "deviceId": device_id, "exp": exp,
-                         "server": "lens-gateway/0.1.0", "accessToken": access,
-                         "resume": resume})
+        hello = {"type": "hello_ok", "deviceId": device_id, "server": "lens-gateway/0.1.4",
+                 "resume": resume, "sessionControls": session.supports_session_controls}
+        if session.navigation_enabled:
+            hello["navigation"] = True
+        if simulator or paired_text:
+            hello["textInput"] = True
+        if not simulator:
+            access, exp = self.auth.issue_access(device_id)
+            hello.update(accessToken=access, exp=exp)
+        await send_json(hello)
+        if session.navigation_enabled and session.navigation is not None:
+            await session.navigation.attach()
         # 连上就先拉一次遥测，免得在设备下一次状态变化之前网关一直"不知道电量"。
         # 拉回来的值记作 source="poll"（可能是手机端缓存），不冒充新鲜值。
         await session.request_telemetry()
 
+        restore = asyncio.create_task(session.restore_progress())
+        jobs = asyncio.create_task(session.watch_jobs(send_json))
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.BINARY:
@@ -250,16 +406,29 @@ class LensServer:
                         obj = json.loads(msg.data)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(obj, dict):
+                        continue
                     if obj.get("type") == "ping":
                         await send_json({"type": "pong", "t": obj.get("t", 0)})
-                    elif obj.get("type") == "refresh":
+                    elif obj.get("type") == "refresh" and not simulator:
                         await self._handle_refresh(send_json, obj)
+                    elif obj.get("type") == "text" and (simulator or paired_text):
+                        text = obj.get("text")
+                        if not isinstance(text, str) or not 0 < len(text.strip()) <= 4000:
+                            await send_json({"type": "error", "code": "bad_text"})
+                        elif not await session.voice.submit_text(text.strip()):
+                            await send_json({"type": "error", "code": "busy"})
                     else:
                         await session.handle_text(obj)
         finally:
+            restore.cancel()
+            jobs.cancel()
             if self.active_ws.get(device_id) is ws:
                 del self.active_ws[device_id]
                 session.detach()
+                if session.navigation is not None:
+                    await session.navigation.detach()
+            await asyncio.gather(restore, jobs, return_exceptions=True)
         return ws
 
     def _client_key(self, req: web.Request) -> str:

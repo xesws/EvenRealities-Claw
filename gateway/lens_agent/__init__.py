@@ -1,7 +1,3 @@
-"""自研的轻量眼镜 agent。
-
-设计定稿见 `docs/AGENT-LAYER.md`。三句话版本：
-- **手写 loop**，不用框架 —— 每一步的权限检查都在 `loop.py` 里看得见；
-- **skill 由代码选，模型无权参与** —— 否则一次提示注入就能自己升权限；
-- **能力枚举里没有 exec** —— 没有 shell、没有任意文件读写、没有代码执行。
+"""Lens personal agent. Model-selected tools run through the registered dispatcher
+inside the configured runtime and workspace permissions.
 """

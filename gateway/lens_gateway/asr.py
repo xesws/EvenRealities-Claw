@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -16,6 +18,15 @@ import numpy as np
 from .config import AsrConfig
 
 log = logging.getLogger(__name__)
+
+_NEMOTRON_TAG = re.compile(r"<\|[^|]+\|>")
+_MULTI_SPACE = re.compile(r"[ \t]{2,}")
+
+
+def _clean_nemotron_text(text: str) -> str:
+    cleaned = _NEMOTRON_TAG.sub("", text)
+    cleaned = _MULTI_SPACE.sub(" ", cleaned)
+    return cleaned.strip()
 
 
 @dataclass
@@ -194,6 +205,203 @@ class AsrEngine:
                 return FinalResult(text="", avg_logprob=-2.0)
             text, avg = await loop.run_in_executor(None, self._decode, self._final_model, audio, 2)
             return FinalResult(text=text, avg_logprob=avg)
+
+
+class NemotronStream:
+    """单轮 PTT 的 Nemotron 3.5 增量流式解码句柄。
+
+    音频直接在内存中按 float32 喂入 Cache-Aware FastConformer-RNNT，不落盘。
+    解码操作经由引擎的 `_ml_lock` 串行保护，即使协程中途被 cancel，也不会并发踩 MLX/Metal。
+    """
+
+    def __init__(self, engine: "NemotronAsrEngine", session):
+        self._engine = engine
+        self._session = session
+        self._chunks: list[str] = []
+        self._cancelled = False
+        self._finished = False
+        self._cleaned_up = False
+
+    def feed(self, pcm: bytes) -> None:
+        if self._cancelled or self._finished or not pcm:
+            return
+        samples = AsrEngine.pcm_to_float(pcm)
+        if samples.size == 0:
+            return
+        try:
+            self._session.feed(samples)
+        except (RuntimeError, BufferError) as exc:
+            log.warning("nemotron stream feed skipped: %s", exc)
+
+    def _step_sync(self) -> str:
+        with self._engine._ml_lock:
+            if self._cancelled or self._finished:
+                return _clean_nemotron_text("".join(self._chunks))
+            for _ in range(64):
+                if self._session.done:
+                    break
+                with self._session._lock:
+                    q_before = self._session._queued
+                e_before = len(self._session._encoded)
+                deltas = self._session.step(max_decode_tokens=64)
+                if deltas:
+                    self._chunks.extend(deltas)
+                with self._session._lock:
+                    q_after = self._session._queued
+                e_after = len(self._session._encoded)
+                if q_after == q_before and e_after == e_before:
+                    break
+            return _clean_nemotron_text("".join(self._chunks))
+
+    async def step(self) -> str:
+        if self._cancelled or self._finished:
+            return _clean_nemotron_text("".join(self._chunks))
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._step_sync)
+
+    def _finish_sync(self) -> FinalResult:
+        with self._engine._ml_lock:
+            if self._cancelled or self._finished:
+                text = _clean_nemotron_text("".join(self._chunks))
+                return FinalResult(text=text, avg_logprob=0.0 if text else -2.0)
+            self._finished = True
+            self._session.close()
+            for _ in range(512):
+                if self._session.done:
+                    break
+                deltas = self._session.step(max_decode_tokens=64)
+                if deltas:
+                    self._chunks.extend(deltas)
+            self._engine._clear_cache()
+            text = _clean_nemotron_text("".join(self._chunks))
+            return FinalResult(text=text, avg_logprob=0.0 if text else -2.0)
+
+    async def finish(self) -> FinalResult:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._finish_sync)
+
+    def _cancel_sync(self) -> None:
+        with self._engine._ml_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+            self._session.cancel()
+            self._engine._clear_cache()
+
+    async def cancel(self) -> None:
+        self._cancelled = True
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._cancel_sync)
+
+
+class NemotronAsrEngine:
+    """NVIDIA Nemotron 3.5 ASR Streaming (MLX) 后端。
+
+    提供真增量流式接口 `open_stream()`（单步 ~16ms、松手收尾 ~45ms），
+    同时保留 `partial()` / `final()` 兼容接口供单测或非流式路径调用。
+    """
+
+    def __init__(self, cfg: AsrConfig):
+        self.cfg = cfg
+        self._model = None
+        self._session_cls = None
+        self._mx = None
+        self._ml_lock = threading.Lock()
+        self.ready = False
+
+    def _load(self) -> None:
+        if self._model is not None:
+            return
+        import mlx.core as mx
+        from mlx_audio.stt import load as load_stt
+        from mlx_audio.stt.models.nemotron_asr.session import NemotronStreamingSession
+
+        log.info("loading nemotron mlX model %s", self.cfg.nemotron_model)
+        self._mx = mx
+        self._session_cls = NemotronStreamingSession
+        self._model = load_stt(self.cfg.nemotron_model)
+
+    def _clear_cache(self) -> None:
+        if self._mx is not None:
+            self._mx.clear_cache()
+
+    def _new_session_sync(self):
+        with self._ml_lock:
+            self._load()
+            return self._session_cls(
+                self._model,
+                language=self.cfg.nemotron_language or "auto",
+                transcription_delay_ms=self.cfg.nemotron_delay_ms,
+            )
+
+    def _warmup_sync(self) -> None:
+        with self._ml_lock:
+            self._load()
+            sess = self._session_cls(
+                self._model,
+                language=self.cfg.nemotron_language or "auto",
+                transcription_delay_ms=self.cfg.nemotron_delay_ms,
+            )
+            sess.feed(np.zeros(8000, dtype=np.float32))
+            sess.close()
+            for _ in range(64):
+                if sess.done:
+                    break
+                sess.step(max_decode_tokens=64)
+            self._clear_cache()
+
+    async def warmup(self) -> None:
+        """加载模型并用 0.5s 静音预编译 Metal kernel。幂等。"""
+        if self.ready:
+            return
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, self._warmup_sync)
+        self.ready = True
+        log.info(
+            "nemotron asr warmup done (model=%s, lang=%s, delay=%dms)",
+            self.cfg.nemotron_model,
+            self.cfg.nemotron_language,
+            self.cfg.nemotron_delay_ms,
+        )
+
+    async def open_stream(self) -> NemotronStream:
+        loop = asyncio.get_running_loop()
+        session = await loop.run_in_executor(None, self._new_session_sync)
+        return NemotronStream(self, session)
+
+    def _generate_sync(self, audio: np.ndarray) -> str:
+        with self._ml_lock:
+            self._load()
+            out = self._model.generate(
+                self._mx.array(audio),
+                language=self.cfg.nemotron_language or "auto",
+            )
+            self._clear_cache()
+            raw = getattr(out, "text", str(out))
+            return _clean_nemotron_text(raw)
+
+    async def partial(self, pcm: bytes) -> str:
+        tail = int(self.cfg.partial_tail_seconds * 16000) * 2
+        audio = AsrEngine.pcm_to_float(pcm[-tail:])
+        if len(audio) < 1600:
+            return ""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(None, self._generate_sync, audio)
+
+    async def final(self, pcm: bytes) -> FinalResult:
+        audio = AsrEngine.pcm_to_float(pcm)
+        if len(audio) < 1600:
+            return FinalResult(text="", avg_logprob=-2.0)
+        loop = asyncio.get_running_loop()
+        text = await loop.run_in_executor(None, self._generate_sync, audio)
+        return FinalResult(text=text, avg_logprob=0.0 if text else -2.0)
+
+
+def build_asr_engine(cfg: AsrConfig) -> AsrEngine | NemotronAsrEngine:
+    """根据配置构造 ASR 引擎（whisper 或 nemotron）。"""
+    if cfg.backend == "nemotron":
+        return NemotronAsrEngine(cfg)
+    return AsrEngine(cfg)
 
 
 class StablePrefixTracker:

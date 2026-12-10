@@ -286,67 +286,118 @@ SPECS = [
  "name": "architecture",
  "file": "architecture",
  "nodes": [
-  {"id": "zone", "box": (470, 20, 830, 560), "style": ZONE, "label": {
-   "en": "your server — every listener below is loopback-only;\nthe LLM key exists in exactly one process (lens_agent)",
-   "zh": "你自己的服务器 —— 下面每个监听都只开在回环上；\nLLM key 只存在于一个进程里（lens_agent）"}},
+  {"id": "caption", "box": (400, 0, 970, 26), "style": ZONE, "label": {
+   "en": "your server — the gateway faces the phone · agent and MCP stay on loopback · the LLM key exists once",
+   "zh": "你自己的服务器 —— 网关面向手机 · agent 与 MCP 只在回环 · LLM key 只存在一份"}},
 
-  {"id": "g2", "box": (40, 250, 170, 110), "style": DEV, "label": {
-   "en": "G2 glasses\n576×288 per eye · 4-bit\n4-mic array · no speaker",
-   "zh": "G2 眼镜\n每只眼 576×288 · 4 位灰阶\n4 麦阵列 · 没有扬声器"}},
+  {"id": "edge", "box": (30, 40, 330, 240), "style": ZONE, "label": {
+   "en": "wearable edge", "zh": "穿戴边缘"}},
+  {"id": "g2", "box": (45, 85, 125, 105), "style": DEV, "label": {
+   "en": "G2 glasses\n576×288 per eye\n4-bit · 4-mic\nBLE 5.2",
+   "zh": "G2 眼镜\n每只眼 576×288\n4 位灰阶 · 4 麦\nBLE 5.2"}},
+  {"id": "phone", "box": (205, 70, 140, 165), "style": BOX, "label": {
+   "en": "Phone · Even App\nWebView\n\nLens plugin\nmic → 16 kHz PCM\npaints HUD frames\nwatchdog",
+   "zh": "手机 · Even App\nWebView\n\nLens 插件\n开麦 → 16kHz PCM\n只画 HUD 帧\n看门狗"}},
 
-  {"id": "phone", "box": (260, 235, 170, 140), "style": BOX, "label": {
-   "en": "Phone · Even App\nWebView\n\nLens plugin:\ndumb terminal\n+ watchdog",
-   "zh": "手机 · Even App\nWebView\n\nLens 插件：\n哑终端\n+ 看门狗"}},
+  {"id": "gw", "box": (400, 40, 400, 700), "style": GW_TITLE, "label": {
+   "en": "Lens Gateway · transport only (Python / aiohttp)",
+   "zh": "Lens Gateway · 只做传输（Python / aiohttp）"}},
+  {"id": "gw_ws", "box": (418, 80, 364, 50), "style": GW, "label": {
+   "en": "WS server · pairing · device JWT\nauth.py · revocable short-lived token",
+   "zh": "WS 服务 · 配对 · 设备 JWT\nauth.py · 可吊销的短期令牌"}},
+  {"id": "gw_asr", "box": (418, 140, 364, 60), "style": GW, "label": {
+   "en": "voice pipeline (PTT) + streaming ASR\npartial for HUD · final for routing",
+   "zh": "语音管线（按住说话）+ 流式 ASR\npartial 只上屏 · final 才用于路由"}},
+  {"id": "gw_fmt", "box": (418, 210, 364, 76), "style": GW, "label": {
+   "en": "formatting — pure functions, no IO\ncontract · glyphs · metrics\n→ wrap → paginate → sanitize",
+   "zh": "排版 —— 纯函数，无 IO\ncontract · glyphs · metrics\n→ 折行 → 分页 → 净化"}},
+  {"id": "gw_hud", "box": (418, 296, 364, 66), "style": GW, "label": {
+   "en": "device — HUD state machine\nframe lease (one screen, one holder)\ntelemetry cache, never invented",
+   "zh": "device —— HUD 状态机\n帧租约（一块屏只有一个持有者）\n遥测缓存，从不编造数值"}},
+  {"id": "gw_prov", "box": (418, 372, 364, 94), "style": GW, "label": {
+   "en": "providers — AgentProvider, 6 methods\nopenclaw (WS v3) · lens (WS v1)\nhermes (HTTP + SSE, auto-reject approvals)\nW6 provenance: model + production flag",
+   "zh": "providers —— AgentProvider，6 个方法\nopenclaw（WS v3）· lens（WS v1）\nhermes（HTTP + SSE，自动拒批）\nW6 溯源：模型名 + production 标记"}},
+  {"id": "gw_note", "box": (418, 478, 364, 140), "style": ZONE, "label": {
+   "en": "transport only\nno agent logic · no LLM key\nthe device JWT is the only device credential\nvoice preempts any external render",
+   "zh": "只做传输\n不含 agent 逻辑 · 不持有 LLM key\n设备侧唯一的凭证是可吊销的 JWT\n用户开口时无条件抢占外部写屏"}},
+  {"id": "gw_ctrl", "box": (418, 650, 364, 60), "style": GW, "label": {
+   "en": "control plane · 9 routes · Bearer\nsame lease for MCP and voice",
+   "zh": "控制面 · 9 个路由 · Bearer\nMCP 和语音共用同一套租约"}},
 
-  {"id": "gw", "box": (500, 55, 320, 300), "style": GW_TITLE, "label": {
-   "en": "Lens Gateway  (Python / aiohttp)", "zh": "Lens Gateway（Python / aiohttp）"}},
-  {"id": "gw1", "box": (520, 95, 280, 44), "style": GW, "label": {
-   "en": "WS server · device JWT · pairing",
-   "zh": "WS 服务 · 设备 JWT · 配对"}},
-  {"id": "gw2", "box": (520, 147, 280, 44), "style": GW, "label": {
-   "en": "ASR (faster-whisper, streaming)",
-   "zh": "ASR（faster-whisper，流式）"}},
-  {"id": "gw3", "box": (520, 199, 280, 44), "style": GW, "label": {
-   "en": "formatting: pretext metrics → wrap → 8 lines",
-   "zh": "排版：pretext 度量 → 折行 → 每页 8 行"}},
-  {"id": "gw4", "box": (520, 251, 280, 44), "style": GW, "label": {
-   "en": "HUD state machine · frame lease (W1)",
-   "zh": "HUD 状态机 · 帧租约（W1）"}},
-  {"id": "gw5", "box": (520, 303, 280, 40), "style": GW, "label": {
-   "en": "control plane · 9 routes · Bearer",
-   "zh": "控制面 · 9 个路由 · Bearer"}},
+  {"id": "agent", "box": (900, 40, 470, 700), "style": AGENT_B + ";verticalAlign=top", "label": {
+   "en": "lens_agent · capability layer (default swe · loopback 18790)",
+   "zh": "lens_agent · 能力层（默认 swe · 回环 18790）"}},
+  {"id": "ag_srv", "box": (918, 80, 434, 50), "style": AGENT, "label": {
+   "en": "server.py — Lens Agent Protocol v1\nloopback only · no auth (A1)\nemits delta · tool · schedule · notify",
+   "zh": "server.py —— Lens Agent Protocol v1\n仅回环 · 不做认证（A1）\n发出 delta · tool · schedule · notify"}},
+  {"id": "ag_loop", "box": (918, 140, 434, 66), "style": AGENT, "label": {
+   "en": "loop.py — hand-written loop\nroute → tools → deadline → honest degrade\nmax_turns 4 (swe 8) · history 6 messages",
+   "zh": "loop.py —— 手写循环\n路由 → 工具 → 截止时间 → 诚实降级\nmax_turns 4（swe 8）· 历史 6 条消息"}},
+  {"id": "ag_skill", "box": (918, 216, 434, 72), "style": AGENT, "label": {
+   "en": "skills.py — 8 skills, chosen by regex route()\nask · daily · weather · math\nlist · device · remind · swe\nskill = prompt + tool whitelist + budget",
+   "zh": "skills.py —— 8 个 skill，由正则 route() 选定\nask · daily · weather · math\nlist · device · remind · swe\nskill = 系统提示 + 工具白名单 + 预算"}},
+  {"id": "ag_policy", "box": (918, 298, 434, 52), "style": AGENT, "label": {
+   "en": "policy.check() — the only authorization point\naudit.jsonl — one line per call and per denial",
+   "zh": "policy.check() —— 唯一的授权点\naudit.jsonl —— 每次调用、每次拒绝各一行"}},
+  {"id": "ag_reg", "box": (918, 358, 434, 196), "style": AGENT_B + ";verticalAlign=top", "label": {
+   "en": "tool registry — 23 tools", "zh": "工具注册表 —— 23 个工具"}},
+  {"id": "ag_base", "box": (932, 392, 406, 38), "style": AGENT, "label": {
+   "en": "base 12 — now · days_until · device · weather\ncalc · currency · list_* · remind_*",
+   "zh": "基础 12 —— now · days_until · device · weather\ncalc · currency · list_* · remind_*"}},
+  {"id": "ag_swe", "box": (932, 438, 406, 38), "style": AGENT, "label": {
+   "en": "SWE 6 — list_dir · glob_files · read_file\ngrep_files · write_file · edit_file",
+   "zh": "SWE 6 —— list_dir · glob_files · read_file\ngrep_files · write_file · edit_file"}},
+  {"id": "ag_mac", "box": (932, 484, 406, 30), "style": AGENT, "label": {
+   "en": "macOS 3 — git_info · clipboard_read/write",
+   "zh": "macOS 3 —— git_info · clipboard_read/write"}},
+  {"id": "ag_web", "box": (932, 520, 406, 28), "style": AGENT, "label": {
+   "en": "web 2 — web_search · web_fetch",
+   "zh": "联网 2 —— web_search · web_fetch"}},
+  {"id": "ag_sandbox", "box": (918, 564, 434, 66), "style": AGENT, "label": {
+   "en": "workspace.py — one sandbox for every FS tool\nroots: ~/dev · Desktop · Documents · Downloads\nblocks .env/.ssh/*.pem · 2 MB read / 512 KB write",
+   "zh": "workspace.py —— 所有文件工具共用的沙盒\n根目录：~/dev · 桌面 · 文稿 · 下载\n屏蔽 .env/.ssh/*.pem · 读 2MB / 写 512KB"}},
+  {"id": "ag_rem", "box": (918, 640, 212, 50), "style": AGENT, "label": {
+   "en": "reminders.py\nstate + timer live here\nringing happens on the gateway",
+   "zh": "reminders.py\n状态与计时在这里\n响铃交给网关"}},
+  {"id": "ag_llm", "box": (1140, 640, 212, 50), "style": AGENT, "label": {
+   "en": "llm/deepseek.py\nSSE · thinking off\nCoT dropped, never on screen",
+   "zh": "llm/deepseek.py\nSSE · 关闭 thinking\n思维链丢弃，绝不上屏"}},
 
-  {"id": "agent", "box": (960, 90, 320, 120), "style": AGENT_B, "label": {
-   "en": "lens_agent  (own process)\n\n~900-line hand-written loop\n12 tools · 7 skills · 4 gates\nDeepSeek over OpenAI-compatible HTTP",
-   "zh": "lens_agent（独立进程）\n\n约 900 行手写 loop\n12 个工具 · 7 个 skill · 四道闸\nDeepSeek（OpenAI 兼容端点）"}},
-  {"id": "claw", "box": (960, 240, 320, 60), "style": AGENT, "label": {
-   "en": "OpenClaw gateway  (optional 3rd party)",
-   "zh": "OpenClaw 网关（可选的第三方）"}},
-  {"id": "mcp", "box": (960, 400, 320, 90), "style": MCP, "label": {
-   "en": "lens_mcp  (own process)\n8 tools · 3 resources · 1 prompt\nholds no mic, no ASR, no device keys",
-   "zh": "lens_mcp（独立进程）\n8 tools · 3 resources · 1 prompt\n不持有麦克风 / ASR / 设备凭证"}},
-  {"id": "vendor", "box": (960, 625, 320, 55), "style": BOX, "label": {
-   "en": "any vendor model · Claude Code · your IDE",
-   "zh": "任意厂商模型 · Claude Code · 你的 IDE"}},
+  {"id": "mcp", "box": (400, 810, 400, 120), "style": MCP, "label": {
+   "en": "lens_mcp — separate process, no mic / ASR / device keys\n8 tools · 3 resources · 1 prompt\ntextkit_paginate · hud_show/page/clear/release\nglasses_list/telemetry/events · frame lease",
+   "zh": "lens_mcp —— 独立进程，不持有麦克风 / ASR / 设备凭证\n8 个工具 · 3 个资源 · 1 个 prompt\ntextkit_paginate · hud_show/page/clear/release\nglasses_list/telemetry/events · 帧租约"}},
+  {"id": "vendor", "box": (50, 820, 300, 100), "style": BOX, "label": {
+   "en": "any vendor model\nClaude Code · your IDE · another agent\n\nspeaks MCP over streamable HTTP",
+   "zh": "任意厂商模型\nClaude Code · 你的 IDE · 另一个 agent\n\n通过 streamable HTTP 说 MCP"}},
+
+  {"id": "ds", "box": (900, 810, 150, 100), "style": BOX, "label": {
+   "en": "DeepSeek API\n/chat/completions\nSSE\nkey only in\nlens_agent",
+   "zh": "DeepSeek API\n/chat/completions\nSSE\nkey 只在\nlens_agent"}},
+  {"id": "wx", "box": (1070, 810, 160, 100), "style": BOX, "label": {
+   "en": "Open-Meteo\nFrankfurter\n\nweather · FX\nHTTPS",
+   "zh": "Open-Meteo\nFrankfurter\n\n天气 · 汇率\nHTTPS"}},
+  {"id": "web", "box": (1250, 810, 190, 100), "style": BOX, "label": {
+   "en": "web_search / web_fetch\n\nTavily → Brave → DDG\n→ Wikipedia\npublic HTTP only\nSSRF blocked",
+   "zh": "web_search / web_fetch\n\nTavily → Brave → DDG\n→ 维基百科\n只允许公网 HTTP\nSSRF 已阻断"}},
  ],
  "edges": [
-  {"from": "g2", "to": "phone", "style": BOTH + ";labelDy=-80", "label": {
-   "en": "BLE 5.2\n16 kHz PCM up / HUD frames down",
-   "zh": "BLE 5.2\n上行 16kHz PCM / 下行 HUD 帧"}, "points": [(235, 305)]},
-  {"from": "phone", "to": "gw", "style": BOTH + ";entryX=0;entryY=0.6;labelDy=95;labelDx=-90", "label": {
-   "en": "WSS · Lens protocol v1.1\n(device JWT, revocable)",
-   "zh": "WSS · Lens 协议 v1.1\n（设备 JWT，可吊销）"}, "points": [(470, 305)]},
-  {"from": "gw", "to": "agent", "style": BOTH + ";exitX=1;exitY=0.2;entryX=0;entryY=0.21", "label": {
-   "en": "loopback WS\nagent protocol v1",
-   "zh": "回环 WS\nagent 协议 v1"}, "points": [(890, 115)]},
-  {"from": "gw", "to": "claw", "style": BOTH + ";exitX=1;exitY=0.65;entryX=0;entryY=0.17", "label": {
-   "en": "same protocol,\ndifferent peer",
-   "zh": "同一套协议\n换个对端"}, "points": [(890, 250)]},
-  {"from": "mcp", "to": "gw5", "style": BOTH + ";exitX=0;exitY=0.5;entryX=1;entryY=0.5", "label": {
-   "en": "HTTP + Bearer\n9 routes",
-   "zh": "HTTP + Bearer\n9 个路由"}, "points": [(890, 445), (890, 323)]},
-  {"from": "vendor", "to": "mcp", "style": E, "label": {
-   "en": "MCP streamable HTTP", "zh": "MCP streamable HTTP"}},
+  {"from": "g2", "to": "phone", "style": BOTH + ";exitX=1;exitY=0.5;entryX=0;entryY=0.5"},
+  {"from": "phone", "to": "gw_ws", "style": BOTH + ";exitX=1;exitY=0.6;entryX=0;entryY=0.5", "label": {
+   "en": "WSS\nLens v1.1\nJWT",
+   "zh": "WSS\nLens v1.1\nJWT"}, "points": [(375, 169), (375, 105)]},
+  {"from": "gw", "to": "ag_srv", "style": BOTH + ";exitX=1;exitY=0.2;entryX=0;entryY=0.5", "label": {
+   "en": "loopback WS\nagent proto v1",
+   "zh": "回环 WS\nagent 协议 v1"}, "points": [(850, 180), (850, 105)]},
+  {"from": "mcp", "to": "gw_ctrl", "style": BOTH + ";exitX=0.5;exitY=0;entryX=0.5;entryY=1", "label": {
+   "en": "HTTP + Bearer\n9 routes · lease",
+   "zh": "HTTP + Bearer\n9 个路由 · 租约"}},
+  {"from": "vendor", "to": "mcp", "style": E},
+  {"from": "agent", "to": "ds", "style": E + ";exitX=0.16;exitY=1;entryX=0.5;entryY=0", "label": {
+   "en": "HTTPS / SSE", "zh": "HTTPS / SSE"}},
+  {"from": "agent", "to": "wx", "style": E + ";exitX=0.53;exitY=1;entryX=0.5;entryY=0", "label": {
+   "en": "HTTPS", "zh": "HTTPS"}},
+  {"from": "agent", "to": "web", "style": E + ";exitX=0.92;exitY=1;entryX=0.45;entryY=0", "label": {
+   "en": "HTTPS", "zh": "HTTPS"}},
  ],
 },
 

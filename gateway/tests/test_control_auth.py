@@ -100,7 +100,7 @@ class TestControlAuth:
         resp = await client.get("/healthz")
         assert resp.status == 200
         body = await resp.json()
-        assert set(body) == {"ok", "asr_ready", "openclaw", "agent", "devices", "sessions"}
+        assert set(body) == {"ok", "asr_ready", "asr_backend", "openclaw", "agent", "devices", "sessions"}
         # W6：agent 溯源必须在**公开**的 /healthz 上 —— 演示时任何人都能当场
         # curl 一下自证「后面挂的不是替身」，需要密钥就失去意义了
         assert set(body["agent"]) == {"connected", "backend", "name", "version",
@@ -238,3 +238,29 @@ class TestPairThrottleOverWs:
         self.server.auth._pair_failures.clear()
         ok = await self._try_pair(client, good)
         assert ok["type"] == "pair_ok"
+
+
+async def test_remote_simulator_text_requires_a_paired_connection(client, monkeypatch):
+    from lens_gateway.voice.pipeline import VoicePipeline
+
+    received = []
+    async def submit(_pipeline, text):
+        received.append(text)
+        return True
+    monkeypatch.setattr(VoicePipeline, "submit_text", submit)
+    async with client.ws_connect("/ws?input=text") as ws:
+        await ws.send_json({"type": "text", "text": "before pairing"})
+        await ws.send_json({"type": "hello", "token": "invalid"})
+        assert (await ws.receive_json())["code"] == "auth_failed"
+        assert received == []
+    headers = {"Authorization": "Bearer test-control-secret"}
+    pair = await (await client.post("/admin/pair-code", headers=headers)).json()
+    async with client.ws_connect("/ws?input=text") as ws:
+        await ws.send_json({"type": "pair", "code": pair["code"], "deviceName": "Remote Simulator"})
+        assert (await ws.receive_json())["type"] == "pair_ok"
+        assert (await ws.receive_json())["textInput"] is True
+        await ws.send_json({"type": "text", "text": "same paired device"})
+        await ws.send_json({"type": "ping", "t": 1})
+        while (await ws.receive_json(timeout=2)).get("type") != "pong":
+            pass
+        assert received == ["same paired device"]

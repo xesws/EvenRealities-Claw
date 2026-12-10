@@ -40,7 +40,12 @@ npm run dev
     重采样到 16kHz s16le mono 后切 ~100ms 块以 `audioEvent` 推回插件）
   - 按钮：模拟单击镜腿（翻页；故意不带 eventType，复现 protobuf 零值省略）、
     双击镜腿（退出）、断网模拟（关掉页面里所有 WebSocket，观察看门狗与退避重连）
-  - 配对屏里填入真实网关地址（如 `ws://localhost:8080/ws`）+ 配对码，即可全链路验证
+  - Vite 开发页可在配对屏填入网关地址（如 `ws://localhost:8080/ws`）+ 配对码，即可全链路验证
+
+从仓库根目录运行 `./demo/start.sh --lens` 后，可打开
+`http://127.0.0.1:8444/plugin/harness/harness.html` 直接测试。打开即连接，
+用「按住说话」测试电脑麦克风和 ASR，或在「文字测试」里输入一句话并回车。
+两种输入共用一个测试会话和眼镜预览，「清屏」会开启新会话。该入口监听本机回环端口。
 
 类型检查与构建：
 
@@ -82,3 +87,8 @@ npm run build         # 产出 dist/（index.html + harness/harness.html + app.j
   accessToken 只存内存，重启后用 refreshToken 先换新再 hello。
 - **PCM 上行**：眼镜 PCM（`audioEvent.audioPcm`，16kHz s16le mono）按 ≤200ms
   （≤6400 字节）合并成二进制帧上行；`ptt stop` 前先冲洗尾块。
+
+通过 Tailscale Serve 使用远程文字模拟器时，Gateway 监听 loopback，在 Gateway 配置中将
+`simulator_origin` 设为私有 HTTPS 来源、`simulator_user` 设为允许使用此个人 Agent 的
+Tailscale 用户登录名，并启用 `simulator_port`。打开该来源的 `/plugin/harness/harness.html`
+会直接进入文字模拟器。页面的「测试设备配对」单独打开常规设备配对流程。

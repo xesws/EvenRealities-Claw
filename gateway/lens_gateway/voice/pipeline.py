@@ -11,6 +11,8 @@ import logging
 import time
 from typing import Callable
 
+from lens_agent.progress import HudProgress
+
 from ..asr import AsrEngine, StablePrefixTracker
 from ..config import Config
 from ..device import HudDevice, style_header
@@ -45,6 +47,11 @@ class VoicePipeline:
         #: 已经在流 ⇒ 是链路断。两者的合理等待时间差好几倍，混在一起必然错判一边。
         self._audio_started = False
         self._tracker = StablePrefixTracker()
+        self._stream = None
+        self._listen_gen = 0
+        self._partial_body = ""
+        self._mic_warned = False
+        self._listen_tick_task: asyncio.Task | None = None
         self._partial_task: asyncio.Task | None = None
         self._confirm_task: asyncio.Task | None = None
 
@@ -56,6 +63,11 @@ class VoicePipeline:
     @property
     def listening(self) -> bool:
         return self.hud.listening
+
+    @property
+    def busy(self) -> bool:
+        confirming = self._confirm_task is not None and not self._confirm_task.done()
+        return self.listening or confirming or self.claw.session_busy(self.session_key)
 
     def on_detach(self) -> None:
         """WS 断开：正在录音就取消（PCM 已经不会再来了）。"""
@@ -71,6 +83,13 @@ class VoicePipeline:
         self._style_sent = False
         self._last_question = ""
 
+    def _stop_listen_tasks(self) -> None:
+        for attr in ("_listen_tick_task", "_partial_task"):
+            task = getattr(self, attr)
+            if task and not task.done():
+                task.cancel()
+            setattr(self, attr, None)
+
     # ---------------------------------------------------------------- 音频入口
 
     async def feed_pcm(self, data: bytes) -> None:
@@ -79,6 +98,8 @@ class VoicePipeline:
         self._pcm.extend(data)
         self._last_audio = time.monotonic()
         self._audio_started = True
+        if self._stream is not None:
+            self._stream.feed(data)
         max_bytes = int(self.cfg.asr.max_utterance_seconds * 16000) * 2
         if len(self._pcm) >= max_bytes:  # 软上限：自动松手（R10）
             await self.ptt_stop()
@@ -88,24 +109,44 @@ class VoicePipeline:
     async def ptt_start(self) -> None:
         if self._confirm_task and not self._confirm_task.done():
             self._confirm_task.cancel()  # 确认期重按 = 重说
+        self._stop_listen_tasks()
+        stale, self._stream = self._stream, None
+        if stale is not None:
+            await stale.cancel()
         self.hud.cancel_timer()
         self._pcm.clear()
         self._tracker.reset()
+        self._partial_body = ""
+        self._mic_warned = False
+        self._listen_gen += 1
+        gen = self._listen_gen
         self.hud.listening = True
         self._listen_started = time.monotonic()
         self._last_audio = self._listen_started
         self._audio_started = False
         # 用户开口 ⇒ 屏幕无条件归语音链路（会抢占 MCP 的写屏租约）
         self.hud.emit("S2", self.hud.status_line("S2", "0:00"), "", urgent=True)
-        if self._partial_task is None or self._partial_task.done():
-            self._partial_task = asyncio.ensure_future(self._partial_loop())
+        # 计时器 + 看门狗与 ASR 解码彻底拆开：即使底层模型偶发耗时，秒数也按 1Hz 顺滑走，
+        # 不会再出现「从 1 秒直接跳到 5 秒」的假死感。
+        self._listen_tick_task = asyncio.ensure_future(self._listen_tick_loop())
+        if hasattr(self.asr, "open_stream"):
+            stream = await self.asr.open_stream()
+            if not self.listening or gen != self._listen_gen:
+                await stream.cancel()
+                return
+            if self._pcm:
+                stream.feed(bytes(self._pcm))
+            self._stream = stream
+        self._partial_task = asyncio.ensure_future(self._partial_loop())
 
-    async def _partial_loop(self) -> None:
+    async def _listen_tick_loop(self) -> None:
+        """独立 1Hz 聆听计时器 + 麦克风看门狗，绝不 await ASR。"""
         hud = self.hud
-        interval = self.cfg.asr.partial_interval_ms / 1000
+        tick = min(0.5, self.cfg.asr.partial_interval_ms / 1000)
+        last_sec = 0
         try:
             while self.listening:
-                await asyncio.sleep(interval)
+                await asyncio.sleep(tick)
                 if not self.listening:
                     break
                 now = time.monotonic()
@@ -118,30 +159,66 @@ class VoicePipeline:
                 budget = (self.cfg.asr.mic_gap_seconds if self._audio_started
                           else self.cfg.asr.mic_warmup_seconds)
                 if silent_for > budget:
+                    self._mic_warned = True
                     hud.emit("S2", hud.status_line("S2", word=hud.msg("mic_silent_word"),
                                                glyph=hud.glyphs["warning"]),
                              hud.msg("mic_silent"), urgent=True)
                     continue
-                status = hud.status_line("S2", fmt_secs(elapsed))
-                if len(self._pcm) < 3200:
-                    hud.emit("S2", status, "")
-                    continue
-                text = await self.asr.partial(bytes(self._pcm))
+                was_warned = self._mic_warned
+                self._mic_warned = False
+                sec = int(elapsed)
+                if sec != last_sec or was_warned:
+                    last_sec = sec
+                    hud.emit("S2", hud.status_line("S2", fmt_secs(elapsed)), self._partial_body)
+        except asyncio.CancelledError:
+            pass
+
+    async def _partial_loop(self) -> None:
+        hud = self.hud
+        stream = self._stream
+        interval = (min(0.16, self.cfg.asr.partial_interval_ms / 1000)
+                    if stream is not None
+                    else self.cfg.asr.partial_interval_ms / 1000)
+        try:
+            while self.listening:
+                await asyncio.sleep(interval)
                 if not self.listening:
                     break
-                stable, tail = self._tracker.update(text)
-                shown = (stable + tail).strip()
+                if stream is not None:
+                    text = await stream.step()
+                    if not self.listening:
+                        break
+                    shown = text.strip()
+                else:
+                    if len(self._pcm) < 3200:
+                        continue
+                    text = await self.asr.partial(bytes(self._pcm))
+                    if not self.listening:
+                        break
+                    stable, tail = self._tracker.update(text)
+                    shown = (stable + tail).strip()
                 body = tail_window(shown + hud.glyphs["cursor"],
                                    hud.layout.body.inner_width,
                                    hud.layout.body.max_lines,
                                    ellipsis=hud.glyphs["ellipsis"]) if shown else ""
-                hud.emit("S2", status, body)
+                changed = body != self._partial_body
+                self._partial_body = body
+                if changed and not self._mic_warned:
+                    elapsed = time.monotonic() - self._listen_started
+                    hud.emit("S2", hud.status_line("S2", fmt_secs(elapsed)), body)
         except asyncio.CancelledError:
             pass
 
     async def cancel_listening(self) -> None:
         self.hud.listening = False
+        self._listen_gen += 1
+        self._stop_listen_tasks()
+        stream, self._stream = self._stream, None
         self._pcm.clear()
+        self._partial_body = ""
+        self._mic_warned = False
+        if stream is not None:
+            await stream.cancel()
         self.hud.emit_idle(urgent=True)
 
     async def ptt_stop(self) -> None:
@@ -149,13 +226,23 @@ class VoicePipeline:
         if not self.listening:
             return
         hud.listening = False
+        self._listen_gen += 1
+        self._stop_listen_tasks()
+        stream, self._stream = self._stream, None
         pcm = bytes(self._pcm)
         self._pcm.clear()
+        self._partial_body = ""
+        self._mic_warned = False
         if len(pcm) < 16000:  # <0.5s 视为误触
+            if stream is not None:
+                await stream.cancel()
             hud.emit_idle(urgent=True)
             return
         hud.emit("S3", hud.status_line("S3"), "", urgent=True)
-        result = await self.asr.final(pcm)
+        if stream is not None:
+            result = await stream.finish()
+        else:
+            result = await self.asr.final(pcm)
         if not result.text:
             hud.emit("S8", hud.status_line("S8", word=hud.msg("not_heard_word")),
                      hud.msg("not_heard"), urgent=True)
@@ -186,6 +273,13 @@ class VoicePipeline:
         await self.dispatch(text)
 
     # ---------------------------------------------------------------- 发给 agent
+
+    async def submit_text(self, text: str) -> bool:
+        """Dispatch test text using the same session and HUD as speech."""
+        if self.busy:
+            return False
+        await self.dispatch(text)
+        return True
 
     async def dispatch(self, text: str) -> None:
         hud = self.hud
@@ -256,6 +350,14 @@ class VoicePipeline:
             hud.emit("S8", hud.status_line("S8"),
                  f'{payload[:30]}\n{hud.msg("agent_error_hint")}', urgent=True)
             hud.start_timer(lambda: hud.idle_after(15))
+
+    def on_agent_progress(self, progress: HudProgress, phase: str) -> None:
+        hud = self.hud
+        hud.progress = progress
+        if phase == "thinking" and hud.state in ("S5", "S6"):
+            hud.emit("S4", hud.status_line("S4"), self._last_question, urgent=True)
+        else:
+            hud.refresh_progress()
 
     def _on_reply_text(self, full_text: str, final: bool) -> None:
         hud = self.hud

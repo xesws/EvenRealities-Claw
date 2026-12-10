@@ -12,7 +12,7 @@ from urllib.parse import urljoin, urlparse
 
 import aiohttp
 
-from .tools import Capability, Tool, _t
+from .tools import Capability, Tool, _t, registered_tool
 
 _USER_AGENT = "EvenRealities-LensAgent/0.1 (+https://github.com/evenrealities)"
 _MAX_FETCH_BYTES = 512 * 1024
@@ -312,23 +312,10 @@ async def _web_search(args: dict) -> str:
     )
 
 
-WEB_SEARCH = Tool(
+WEB_SEARCH = registered_tool(
     name="web_search",
-    description=_t(
-        "联网搜索实时信息、新闻、文档、版本发布、比分、股价等。需要最新事实或不确定的外部知识时用它。",
-        "Search the live web for news, documentation, latest releases, scores, prices, "
-        "or current facts you are not certain about.",
-    ),
     capability=Capability.READ,
     budget_ms=5000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "query": {"type": "string", "description": "Concise search query."},
-            "max_results": {"type": "integer", "description": "Number of results (default 5, max 8)."},
-        },
-        "required": ["query"],
-    },
     handler=_web_search,
     label=_t("搜网页", "Search"),
 )
@@ -383,23 +370,10 @@ async def _web_fetch(args: dict) -> str:
     return _t(f"重定向次数过多：{raw_url}", f"Too many redirects fetching {raw_url}")
 
 
-WEB_FETCH = Tool(
+WEB_FETCH = registered_tool(
     name="web_fetch",
-    description=_t(
-        "抓取公网网页正文并提取纯文本（自动阻止内网与本机地址）。只在搜索摘要不够用或用户给了具体网址时调用。",
-        "Fetch a public http/https webpage and extract readable plain text. Use only when "
-        "search snippets are insufficient or the user gave a specific URL.",
-    ),
     capability=Capability.READ,
     budget_ms=5000,
-    parameters={
-        "type": "object",
-        "properties": {
-            "url": {"type": "string", "description": "Public http:// or https:// URL to fetch."},
-            "max_chars": {"type": "integer", "description": "Max characters of extracted text (default 4000, max 8000)."},
-        },
-        "required": ["url"],
-    },
     handler=_web_fetch,
     label=_t("读网页", "Fetch"),
 )

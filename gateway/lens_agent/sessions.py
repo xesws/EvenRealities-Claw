@@ -8,17 +8,24 @@ import uuid
 
 from .context import (EXCERPT_LIMIT, HISTORY_HINT, CompactionJob, ContextTurn, ConversationContext,
                       PromptBudget, valid_summary, wire_cost)
+from . import jobs
 from .storage import Database, index_text, search_query
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS conversations (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, updated REAL NOT NULL,
-    archived INTEGER NOT NULL DEFAULT 0
+    archived INTEGER NOT NULL DEFAULT 0, last_hud TEXT
 );
 CREATE TABLE IF NOT EXISTS active (
     device TEXT PRIMARY KEY,
     id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS device_conversations (
+    device TEXT NOT NULL,
+    id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    PRIMARY KEY(device, id)
+);
+CREATE INDEX IF NOT EXISTS device_conversations_id ON device_conversations(id);
 CREATE TABLE IF NOT EXISTS turns (
     id TEXT PRIMARY KEY, conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
     question TEXT NOT NULL, answer TEXT NOT NULL, status TEXT NOT NULL
@@ -41,7 +48,17 @@ CREATE INDEX IF NOT EXISTS context_due ON conversation_context(due) WHERE due IS
 
 class Sessions(Database):
     def __init__(self, path, key) -> None:
-        super().__init__(path, key, SCHEMA)
+        super().__init__(path, key, SCHEMA + jobs.SCHEMA)
+        columns = {row["name"] for row in self.conn.execute("PRAGMA table_info(conversations)")}
+        if "last_hud" not in columns:
+            with self.conn:
+                self.conn.execute("ALTER TABLE conversations ADD COLUMN last_hud TEXT")
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO device_conversations SELECT device,id FROM active")
+
+    def _activate(self, device: str, cid: str) -> None:
+        self.conn.execute("INSERT OR IGNORE INTO device_conversations VALUES(?,?)", (device, cid))
+        self.conn.execute("INSERT OR REPLACE INTO active VALUES(?,?)", (device, cid))
 
     def _new(self, device: str, title: str) -> str:
         cid = uuid.uuid4().hex
@@ -49,7 +66,7 @@ class Sessions(Database):
             "INSERT INTO conversations(id, title, updated) VALUES(?,?,?)",
             (cid, title[:120], time.time()),
         )
-        self.conn.execute("INSERT OR REPLACE INTO active VALUES(?,?)", (device, cid))
+        self._activate(device, cid)
         return cid
 
     def open(self, device: str) -> str:
@@ -154,8 +171,19 @@ class Sessions(Database):
                 (now + min(300, 5 * 2 ** min(job.attempts, 6)), job.conversation, job.covered),
             )
 
+    def hud_summary(self, cid: str) -> tuple[int, dict | None]:
+        count = self.conn.execute(
+            "SELECT count(*) FROM turns WHERE conversation=?", (cid,)
+        ).fetchone()[0]
+        row = self.conn.execute("SELECT last_hud FROM conversations WHERE id=?", (cid,)).fetchone()
+        return count, json.loads(row["last_hud"]) if row and row["last_hud"] else None
+
+    def active_hud(self, device: str) -> tuple[int, dict | None]:
+        row = self.conn.execute("SELECT id FROM active WHERE device=?", (device,)).fetchone()
+        return self.hud_summary(row["id"]) if row else (0, None)
+
     def record(self, cid: str, turn_id: str, question: str, answer: str, status: str,
-               extract: bool, compact: bool = False) -> None:
+               extract: bool, hud: dict | None = None, compact: bool = False) -> None:
         with self.conn:
             row = self.conn.execute(
                 "INSERT OR IGNORE INTO turns VALUES(?,?,?,?,?)",
@@ -168,8 +196,9 @@ class Sessions(Database):
                 (row.lastrowid, cid, index_text(question + " " + answer)),
             )
             self.conn.execute(
-                "UPDATE conversations SET updated=?, title=CASE WHEN title='' THEN ? ELSE title END WHERE id=?",
-                (time.time(), question[:80], cid),
+                """UPDATE conversations SET updated=?, title=CASE WHEN title='' THEN ? ELSE title END,
+                   last_hud=COALESCE(?, last_hud) WHERE id=?""",
+                (time.time(), question[:80], json.dumps(hud) if hud is not None else None, cid),
             )
             if extract and status == "complete":
                 self._enqueue({"id": turn_id, "conversation": cid, "text": question[:1200]})
@@ -189,6 +218,38 @@ class Sessions(Database):
     def acknowledge(self, seq: int) -> None:
         with self.conn:
             self.conn.execute("DELETE FROM outbox WHERE seq<=?", (seq,))
+
+    def manage_device(self, action: str, device: str, cid: str, offset: int) -> dict:
+        """Return only the requesting device's current conversation and history."""
+        with self.conn:
+            if action == "new":
+                self._new(device, "")
+            elif action == "resume":
+                if not self.conn.execute(
+                    "SELECT 1 FROM device_conversations WHERE device=? AND id=?", (device, cid),
+                ).fetchone():
+                    raise ValueError("Conversation not found for this device")
+                self.conn.execute("UPDATE conversations SET archived=0 WHERE id=?", (cid,))
+                self._activate(device, cid)
+            elif action == "end":
+                if not self.conn.execute("DELETE FROM active WHERE device=? AND id=?", (device, cid)).rowcount:
+                    raise ValueError("Active conversation changed")
+                self.conn.execute("""UPDATE conversations SET archived=1 WHERE id=?
+                                     AND NOT EXISTS (SELECT 1 FROM active WHERE id=?)""", (cid, cid))
+            elif action != "list":
+                raise ValueError("Unknown device conversation action")
+
+            current = self.conn.execute(
+                """SELECT c.id,c.title,c.updated,c.archived FROM active a
+                   JOIN conversations c ON c.id=a.id WHERE a.device=?""", (device,),
+            ).fetchone()
+            rows = self.conn.execute(
+                """SELECT c.id,c.title,c.updated,c.archived FROM device_conversations d
+                   JOIN conversations c ON c.id=d.id WHERE d.device=? AND c.id<>?
+                   ORDER BY c.updated DESC,c.id LIMIT 51 OFFSET ?""",
+                (device, current["id"] if current else "", offset),
+            )
+            return {"active": dict(current) if current else None, **self._page("sessions", rows, offset)}
 
     def manage(self, action: str, device: str, cid: str, text: str, offset: int = 0) -> dict:
         with self.conn:
@@ -225,7 +286,7 @@ class Sessions(Database):
                 return self._page("turns", rows, offset)
             if action == "resume":
                 self.conn.execute("UPDATE conversations SET archived=0 WHERE id=?", (cid,))
-                self.conn.execute("INSERT OR REPLACE INTO active VALUES(?,?)", (device, cid))
+                self._activate(device, cid)
             elif action == "rename":
                 if not text.strip():
                     raise ValueError("A nonempty title is required")

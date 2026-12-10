@@ -17,11 +17,14 @@ import asyncio
 import json
 import logging
 import uuid
+from collections import deque
 from dataclasses import dataclass, field
 
 from typing import Awaitable, Callable
 
 import aiohttp
+
+from lens_agent.progress import HudProgress
 
 from ..config import AgentConfig
 from .base import UNKNOWN_AGENT, AgentInfo, ChatCallback
@@ -39,6 +42,14 @@ class _Run:
     accumulated: str = ""
     done: asyncio.Event = field(default_factory=asyncio.Event)
     zombie: bool = False
+    location_task: asyncio.Task | None = None
+    navigation_task: asyncio.Task | None = None
+
+
+class LensAgentError(RuntimeError):
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class LensAgentClient:
@@ -54,17 +65,26 @@ class LensAgentClient:
         self._pending: dict[str, asyncio.Future] = {}
         self._runs: dict[str, _Run] = {}
         self._session_runs: dict[str, str] = {}
+        self._retired_runs: deque[str] = deque(maxlen=128)
         self._connect_lock = asyncio.Lock()
         self._reader_task: asyncio.Task | None = None
         self.connected = asyncio.Event()
         self._info: AgentInfo = UNKNOWN_AGENT
         self._supports_sessions = False
+        self._supports_device_sessions = False
+        self.on_jobs_changed: Callable[[str], None] | None = None
+        self.on_location: Callable[[str], Awaitable[dict | None]] | None = None
+        self.on_places: Callable[[str, list], Awaitable[None]] | None = None
+        self.on_navigation: Callable[[str, dict], Awaitable[dict]] | None = None
+        self.supports_navigation = False
+        self._supports_jobs = False
+        self._supports_hud = False
         #: sessionKey → 已发出 chat.send 但还没拿到 runId 的 run（见 chat_send）
         self._pending_runs: dict[str, _Run] = {}
         #: (sessionKey, text) → 把一条到点的提醒送上屏。由 server 注入。
-        #: **这是唯一一条不属于任何 run 的入站事件** —— 提醒到点时那一轮
-        #: 早就结束了，所以它没有 runId 可以挂靠。
+        #: 提醒到点时那一轮早就结束了，所以没有 runId 可以挂靠。
         self.on_notify: "Callable[[str, str], Awaitable[None]] | None" = None
+        self.on_progress: Callable[[str, HudProgress, str], None] | None = None
 
     def info(self) -> AgentInfo:
         return self._info
@@ -100,6 +120,10 @@ class LensAgentClient:
             await self._teardown()
             raise
         self._supports_sessions = hello.get("sessions") is True
+        self._supports_device_sessions = hello.get("deviceSessions") is True
+        self._supports_jobs = hello.get("backgroundJobs") is True
+        self._supports_hud = hello.get("hudProgress") is True
+        self.supports_navigation = hello.get("navigation") is True
         self._info = AgentInfo(
             backend="lens",
             name=str(hello.get("agent") or self.cfg.agent_name),
@@ -153,7 +177,8 @@ class LensAgentClient:
                             fut.set_result(frame.get("payload") or {})
                         else:
                             err = frame.get("error") or {}
-                            fut.set_exception(RuntimeError(err.get("message") or "lens agent error"))
+                            fut.set_exception(LensAgentError(err.get("code") or "internal",
+                                                             err.get("message") or "lens agent error"))
                 elif ftype == "event":
                     await self._on_event(frame)
         except asyncio.CancelledError:
@@ -214,6 +239,10 @@ class LensAgentClient:
         return "".join(parts)
 
     async def _on_event(self, frame: dict) -> None:
+        if frame.get("event") == "jobs.changed":
+            if self.on_jobs_changed:
+                self.on_jobs_changed(str((frame.get("payload") or {}).get("sessionKey", "")))
+            return
         if frame.get("event") == "notify":
             payload = frame.get("payload") or {}
             key, text = str(payload.get("sessionKey") or ""), str(payload.get("text") or "")
@@ -224,19 +253,44 @@ class LensAgentClient:
             return
         payload = frame.get("payload") or {}
         run_id = str(payload.get("runId", ""))
+        if not run_id:
+            return
+        session_key = payload.get("sessionKey")
         run = self._runs.get(run_id)
-        if run is None and self._pending_runs:
-            # 事件跑在 chat.send 的响应前面了（见 chat_send 的注释）。
-            # 眼镜一次只说一句话，同一时刻至多一个占位 run，直接认领。
-            session_key, run = next(iter(self._pending_runs.items()))
-            run.run_id = run_id
-            self._pending_runs.pop(session_key, None)
-            self._runs[run_id] = run
-            self._session_runs[session_key] = run_id
-        if run is None or run.zombie:
+        if run is None and self._pending_runs and run_id not in self._retired_runs:
+            # The reader may see an event before chat_send resumes from its ACK.
+            # Only an unambiguous legacy event can omit the device key.
+            if isinstance(session_key, str):
+                run = self._pending_runs.pop(session_key, None)
+            elif session_key is None and len(self._pending_runs) == 1:
+                _, run = self._pending_runs.popitem()
+            if run is not None:
+                run.run_id = run_id
+                self._runs[run_id] = run
+                self._session_runs[run.session_key] = run_id
+        if run is None or run.zombie or (session_key is not None and session_key != run.session_key):
             return
         state = payload.get("state")
-        if state == "delta":
+        if state == "location_request":
+            rid = payload.get("requestId")
+            if isinstance(rid, str) and self._ws is not None:
+                if run.location_task is not None:
+                    run.location_task.cancel()
+                run.location_task = asyncio.create_task(self._reply_location(self._ws, run, rid))
+        elif state == "navigation_request":
+            rid = payload.get("requestId")
+            request = payload.get("request")
+            if isinstance(rid, str) and isinstance(request, dict) and self._ws is not None:
+                if run.navigation_task is not None:
+                    run.navigation_task.cancel()
+                run.navigation_task = asyncio.create_task(self._reply_navigation(self._ws, run, rid, request))
+        elif state == "places" and self.on_places:
+            await self.on_places(run.session_key, payload.get("items") or [])
+        elif state == "progress":
+            progress = HudProgress.from_wire(payload.get("progress"))
+            if self.on_progress and progress is not None:
+                self.on_progress(run.session_key, progress, str(payload.get("phase") or ""))
+        elif state == "delta":
             text = self._extract_text(payload.get("message") or {})
             if not text:
                 return
@@ -256,6 +310,8 @@ class LensAgentClient:
             tool = payload.get("tool") or {}
             if tool.get("phase") == "start":
                 # HUD S5：工具名给屏幕，正文保持上一问不动（extra 由 pipeline 决定）
+                if tool.get("name") == "places_nearby" and self.on_places:
+                    await self.on_places(run.session_key, [])
                 await run.callback("tool", str(tool.get("label") or tool.get("name") or "工具"), "")
         elif state == "final":
             text = self._extract_text(payload.get("message") or {}) or run.accumulated
@@ -268,15 +324,40 @@ class LensAgentClient:
             run.done.set()
             self._finish(run)
 
+    async def _reply_location(self, socket, run, rid):
+        try:
+            point = await self.on_location(run.session_key) if self.on_location else None
+            if self._ws is socket and not socket.closed and not run.zombie:
+                await socket.send_json({"type": "req", "id": rid, "method": "device.location_result",
+                                        "params": {"requestId": rid, "location": point}})
+        except (ConnectionError, TimeoutError, aiohttp.ClientError):
+            log.debug("Phone location request expired")
+
+    async def _reply_navigation(self, socket, run: _Run, rid: str, request: dict) -> None:
+        try:
+            if self.on_navigation is None:
+                return
+            result = await self.on_navigation(run.session_key, request)
+            if self._ws is socket and not socket.closed and not run.zombie:
+                await socket.send_json({"type": "req", "id": rid, "method": "device.navigation_result",
+                                        "params": {"requestId": rid, **result}})
+        except (ConnectionError, TimeoutError, aiohttp.ClientError):
+            log.debug("Navigation request expired")
+
     def _finish(self, run: _Run) -> None:
+        if run.navigation_task:
+            run.navigation_task.cancel()
+        if run.location_task:
+            run.location_task.cancel()
         self._runs.pop(run.run_id, None)
+        self._retired_runs.append(run.run_id)
         if self._session_runs.get(run.session_key) == run.run_id:
             del self._session_runs[run.session_key]
 
     # ---------------- 对外 API ----------------
 
     def session_busy(self, session_key: str) -> bool:
-        return session_key in self._session_runs
+        return session_key in self._session_runs or session_key in self._pending_runs
 
     async def chat_send(self, session_key: str, message: str, callback: ChatCallback,
                         timeout_ms: int = 180_000, device_state: dict | None = None) -> str:
@@ -290,6 +371,8 @@ class LensAgentClient:
         所以先按 sessionKey 占位登记，拿到真 runId 后再改挂。
         """
         await self.ensure_connected()
+        device_state = dict(device_state or {})
+        navigation = device_state.pop("_navigation", False)
         run = _Run(run_id="", session_key=session_key, callback=callback)
         self._pending_runs[session_key] = run
         try:
@@ -302,6 +385,8 @@ class LensAgentClient:
                 "sessionKey": session_key,
                 "message": message,
                 "budgetMs": self.cfg.budget_ms,
+                "phoneLocation": self.on_location is not None,
+                "navigation": navigation and self.supports_navigation,
                 **({"deviceState": device_state} if device_state else {}),
             })
         except Exception:
@@ -321,16 +406,59 @@ class LensAgentClient:
             # 都会绕过 locale 直接出现在眼镜上。
             raise ConnectionError("与 agent 的连接在这一轮发送过程中断开")
         run.run_id = run_id
-        self._runs[run_id] = run
-        self._session_runs[session_key] = run_id
+        if not run.done.is_set():
+            self._runs[run_id] = run
+            self._session_runs[session_key] = run_id
+        elif run.zombie:
+            self._retired_runs.append(run_id)
         return run_id
 
-    async def reset_session(self, session_key: str) -> None:
+    async def navigation_compute(self, origin: dict, destination: dict, mode: str) -> dict:
+        await self.ensure_connected()
+        return await self._request("navigation.compute", {"origin": origin, "destination": destination,
+                                                         "mode": mode}, timeout=8)
+
+    async def navigation_map(self, origin: dict, zoom: int) -> dict:
+        await self.ensure_connected()
+        return await self._request("navigation.map", {"origin": origin, "zoom": zoom}, timeout=9)
+
+    async def navigation_resolve(self, query: str, origin: dict | None = None) -> list[dict]:
+        await self.ensure_connected()
+        result = await self._request("navigation.resolve", {"query": query, "origin": origin}, timeout=4)
+        return result["items"]
+
+    async def session_progress(self, session_key: str) -> HudProgress | None:
+        if not self._supports_hud or not self.connected.is_set():
+            return None
+        result = await self._request("session.hud", {"sessionKey": session_key}, timeout=2)
+        return HudProgress.from_wire(result.get("progress"))
+
+    async def device_jobs(self, device: str, action: str, jid: str = "", offset: int = 0) -> dict:
+        await self.ensure_connected()
+        if not self._supports_jobs:
+            raise LensAgentError("unsupported", "Background jobs unavailable")
+        return await self._request("job.device", {"sessionKey": device, "action": action,
+                                                  "id": jid, "offset": offset}, timeout=4)
+
+    async def manage_device_sessions(self, session_key: str, action: str, cid: str, offset: int) -> dict:
+        await self.ensure_connected()
+        if not self._supports_device_sessions:
+            raise LensAgentError("unsupported", "Device conversation controls unavailable")
+        return await self._request("session.device", {"sessionKey": session_key, "action": action,
+                                                      "id": cid, "offset": offset}, timeout=4)
+
+    async def reset_session(self, session_key: str) -> HudProgress | None:
         await self.ensure_connected()
         if self._supports_sessions:
-            await self._request("session.new", {"sessionKey": session_key}, timeout=4)
+            result = await self._request("session.new", {"sessionKey": session_key}, timeout=4)
+            return HudProgress.from_wire(result.get("progress"))
+        return None
 
     async def abort(self, session_key: str) -> None:
+        pending = self._pending_runs.pop(session_key, None)
+        if pending is not None:
+            pending.zombie = True
+            pending.done.set()
         run_id = self._session_runs.get(session_key)
         if run_id and run_id in self._runs:
             self._runs[run_id].zombie = True   # 僵尸标记：迟到事件全部丢弃

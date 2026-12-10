@@ -1,0 +1,847 @@
+{
+  "now": {
+    "description": {
+      "zh": "获取当前的本地日期、星期与时间。问到「今天几号」「现在几点」「星期几」时用它。",
+      "en": "Current local date, weekday and time. Use it for any question about what day or what time it is."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "days_until": {
+    "description": {
+      "zh": "算今天到某个日期还有多少天。问到「离X还有几天」「还有多久到」时用它，不要自己数月份。只给月日（如 12-25）就按下一次那天算。",
+      "en": "How many days from today until a date. Use it for any question about how long until something; never count the months yourself. Give just month-day (e.g. 12-25) for the next occurrence."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "date": {
+          "type": "string",
+          "description": "'12-25' for the next occurrence, or '2026-12-25'."
+        }
+      },
+      "required": [
+        "date"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "device": {
+    "description": {
+      "zh": "读眼镜自己的状态：电量、是否在充电、是否戴着。问到「我眼镜还有多少电」「充上电了吗」时用它，不要猜。",
+      "en": "Read the state of the glasses themselves: battery level, whether they are charging, whether they are being worn. Use it whenever the user asks about their glasses; never guess."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "get_location": {
+    "description": {
+      "zh": "在任务需要用户当前位置时，向当前手机或浏览器请求一次定位。成功后其他工具可传 use_current_location=true 使用本轮坐标。用户询问所在地时通过 detail 获取所需信息。",
+      "en": "Request a one-time fix from the current phone or browser. Pass use_current_location=true to compatible tools on success, or request a specific detail when the user asks where they are."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "detail": {
+          "type": "string",
+          "enum": ["city", "coordinates", "both", "street", "neighborhood"],
+          "description": "Return the requested city, coordinates, nearby street, or neighborhood (or named area if available). 'both' means city and coordinates. Omit when another tool only needs the position."
+        },
+        "report_only": {
+          "type": "boolean",
+          "description": "Show this location report directly and finish the turn. Use only if this single lookup answers the entire request. Omit if the user asks for another task too, such as nearby cafes."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "weather": {
+    "description": {
+      "zh": "查实时天气和当天温度。传城市名，或在 get_location 成功后传 use_current_location=true。两项都省略时查常驻城市。",
+      "en": "Current conditions and today's temperatures. Pass a city or use_current_location=true after get_location succeeds. With neither, use the configured home city."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "location": {
+          "type": "string",
+          "description": "City name, e.g. 'Tokyo'."
+        },
+        "use_current_location": {
+          "type": "boolean",
+          "description": "Use the position already obtained by get_location in this turn. Omit location when true."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "calc": {
+    "description": {
+      "zh": "精确计算一个算术表达式。**任何算术都必须用它**，包括小费、折扣、分账、单位换算（自己写成表达式，例如华氏转摄氏写 (350-32)*5/9）、天数差。支持 + - * / // % ** 括号，以及 round/abs/min/max/sqrt/floor/ceil。",
+      "en": "Evaluate an arithmetic expression exactly. **Use it for every calculation**: tips, discounts, splitting a bill, unit conversion (write it as an expression yourself, e.g. Fahrenheit to Celsius is (350-32)*5/9), day counts. Supports + - * / // % ** parentheses and round/abs/min/max/sqrt/floor/ceil."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "expression": {
+          "type": "string",
+          "description": "e.g. '64 * 0.18' or 'round((350-32)*5/9)'"
+        }
+      },
+      "required": [
+        "expression"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "currency": {
+    "description": {
+      "zh": "按欧洲央行参考汇率换算货币。问到汇率、换钱、某个价格折成别的货币时用它。",
+      "en": "Convert money between currencies at the European Central Bank reference rate. Use it for any question about exchange rates or what a price is in another currency."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "from_currency": {
+          "type": "string",
+          "description": "ISO code, e.g. 'USD'"
+        },
+        "to_currency": {
+          "type": "string",
+          "description": "ISO code, e.g. 'EUR'"
+        },
+        "amount": {
+          "type": "number",
+          "description": "How much to convert. Default 1."
+        }
+      },
+      "required": [
+        "from_currency",
+        "to_currency"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "list_show": {
+    "description": {
+      "zh": "读出用户的清单（购物清单、待办等）。问到「清单上有什么」「我要买什么」时用它。",
+      "en": "Read back one of the user's lists (shopping, to-do, ...). Use it when they ask what is on a list."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "list": {
+          "type": "string",
+          "description": "Which list, e.g. 'shopping'. Omit to show them all."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "list_add": {
+    "description": {
+      "zh": "往清单里加一条。用户说「记一下」「加到购物清单」「提醒我买…」时用它。**必须真的调用它**，不能只是嘴上说记住了。",
+      "en": "Add one item to a list. Use it when the user says to remember something, or to add it to a shopping or to-do list. **You must actually call it** -- never just say you saved it."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "description": "The item text, short."
+        },
+        "list": {
+          "type": "string",
+          "description": "Which list, e.g. 'shopping'. Omit for the default."
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "list_remove": {
+    "description": {
+      "zh": "从清单里删掉一条。用户说「买到了」「删掉」「做完了」时用它。",
+      "en": "Remove one item from a list. Use it when the user says they got it, finished it, or want it deleted."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "item": {
+          "type": "string",
+          "description": "The item text to remove."
+        },
+        "list": {
+          "type": "string",
+          "description": "Which list. Omit for the default."
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "remind_set": {
+    "description": {
+      "zh": "提醒用户一件事：要么「若干分钟之后」（minutes），要么「几点钟」（at）。「10 分钟后叫我」用 minutes=10；「明早九点提醒我看牙医」用 at=\"09:00\"。**必须真的调用**，不能只是嘴上答应。分钟数可以是小数（0.5 就是 30 秒）。只支持 24 小时以内。",
+      "en": "Remind the user of something, either after a number of minutes (minutes) or at a clock time (at). 'in 10 minutes' is minutes=10; 'tomorrow at 9, call the dentist' is at=\"09:00\". **You must actually call it** -- never just promise. Minutes may be fractional (0.5 = 30 seconds). Within 24 hours only."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "minutes": {
+          "type": "number",
+          "description": "How many minutes from now. Fractions are fine: 0.5 is 30 seconds, 90 is an hour and a half."
+        },
+        "at": {
+          "type": "string",
+          "description": "A clock time in 24-hour HH:MM, e.g. '09:00' or '21:30'. Use this instead of minutes when the user names a time of day. Do not compute the delay yourself."
+        },
+        "day": {
+          "type": "string",
+          "enum": [
+            "today",
+            "tomorrow"
+          ],
+          "description": "Only with at. Omit it and the next occurrence of that clock time is used, which is what people usually mean."
+        },
+        "text": {
+          "type": "string",
+          "description": "What to say when it fires, short."
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "remind_list": {
+    "description": {
+      "zh": "列出还没响的提醒。",
+      "en": "List the reminders that have not fired yet."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "remind_cancel": {
+    "description": {
+      "zh": "取消一条还没响的提醒。",
+      "en": "Cancel a reminder that has not fired yet."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Part of the reminder text. Omit if there is only one."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "list_dir": {
+    "description": {
+      "zh": "列出工作区目录里的文件与子目录。不传 path 时返回允许访问的根目录和项目清单。",
+      "en": "List files and subdirectories in a workspace directory. Omit path to see allowed workspace roots and top-level projects."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Directory path (absolute, ~/..., or relative to workspace). Omit for overview."
+        },
+        "max_entries": {
+          "type": "integer",
+          "description": "Max entries to return (default 50, max 100)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "glob_files": {
+    "description": {
+      "zh": "按通配符查找工作区内的文件（按最近修改时间倒序），例如 '**/*.py' 或 '*config*'。",
+      "en": "Find files in the workspace by glob pattern, sorted by most recently modified (e.g. '**/*.py' or '*config*')."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Glob pattern, e.g. '**/*.py' or '*.md'."
+        },
+        "path": {
+          "type": "string",
+          "description": "Base directory to search. Omit for default workspace."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Max files to return (default 40, max 100)."
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "read_file": {
+    "description": {
+      "zh": "读取工作区内文本文件的内容（带行号）。支持 start_line 和 max_lines 分段阅读。",
+      "en": "Read a text file inside the workspace with line numbers. Supports start_line and max_lines for pagination."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Path to the file inside allowed workspace roots."
+        },
+        "start_line": {
+          "type": "integer",
+          "description": "1-based starting line number (default 1)."
+        },
+        "max_lines": {
+          "type": "integer",
+          "description": "Max lines to read (default 120, max 300)."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "grep_files": {
+    "description": {
+      "zh": "在工作区文件或目录中按关键词/正则搜索文本内容，返回文件路径、行号与命中行。",
+      "en": "Search text or regex across workspace files, returning file path, line number and matching line."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Text or regex pattern to search for."
+        },
+        "path": {
+          "type": "string",
+          "description": "Directory or file to search. Omit for default workspace."
+        },
+        "glob": {
+          "type": "string",
+          "description": "Optional file filter such as '*.py' or '*.ts'."
+        },
+        "ignore_case": {
+          "type": "boolean",
+          "description": "Case-insensitive search (default true)."
+        },
+        "max_matches": {
+          "type": "integer",
+          "description": "Max matching lines (default 30, max 60)."
+        }
+      },
+      "required": [
+        "pattern"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "write_file": {
+    "description": {
+      "zh": "在允许的工作区目录内创建、覆盖或追加文本文件（默认 create，避免误覆盖已有文件）。",
+      "en": "Create, overwrite, or append a text file inside allowed workspace roots (defaults to mode='create' to avoid accidental overwrite)."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "File path inside allowed workspace roots."
+        },
+        "content": {
+          "type": "string",
+          "description": "UTF-8 text content to write."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "create",
+            "overwrite",
+            "append"
+          ],
+          "description": "Write mode: create (fail if exists, default), overwrite, or append."
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "edit_file": {
+    "description": {
+      "zh": "精确替换已有文件里的某段文本（先用 read_file 确认原文再调用）。默认要求 old_text 唯一匹配。",
+      "en": "Surgically replace an exact substring in an existing workspace file (read the file first). Requires a unique match unless replace_all=true."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Existing file path inside allowed workspace roots."
+        },
+        "old_text": {
+          "type": "string",
+          "description": "Exact text block to find and replace."
+        },
+        "new_text": {
+          "type": "string",
+          "description": "Replacement text (empty string deletes old_text)."
+        },
+        "replace_all": {
+          "type": "boolean",
+          "description": "Replace every occurrence (default false)."
+        }
+      },
+      "required": [
+        "path",
+        "old_text",
+        "new_text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "git_info": {
+    "description": {
+      "zh": "只读查看工作区 Git 仓库状态（status / log / diff / branch）。",
+      "en": "Inspect a workspace Git repository read-only (status, log, diff, or branch)."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "status",
+            "log",
+            "diff",
+            "branch"
+          ],
+          "description": "Read-only git query to run (default status)."
+        },
+        "path": {
+          "type": "string",
+          "description": "Repository directory inside allowed workspace roots. Omit for default repo."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "Commit count when action='log' (default 10, max 25)."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "clipboard_read": {
+    "description": {
+      "zh": "读取当前 Mac 剪贴板里的文本内容。用户问「我刚才复制了什么」「帮我看下剪贴板」时用它。",
+      "en": "Read the current text from the macOS clipboard. Use when the user asks about what they just copied."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  },
+  "clipboard_write": {
+    "description": {
+      "zh": "把指定文本复制到 Mac 剪贴板。用户说「帮我复制到剪贴板」时用它。",
+      "en": "Copy text to the macOS clipboard when the user asks to copy or save a draft there."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "description": "Plain text to place on the macOS clipboard."
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "web_search": {
+    "description": {
+      "zh": "联网搜索实时信息、新闻、文档、版本发布、比分、股价等。需要最新事实或不确定的外部知识时用它。",
+      "en": "Search the live web for news, documentation, latest releases, scores, prices, or current facts you are not certain about."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Concise search query."
+        },
+        "max_results": {
+          "type": "integer",
+          "description": "Number of results (default 5, max 8)."
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "web_fetch": {
+    "description": {
+      "zh": "抓取公网网页正文并提取纯文本（自动阻止内网与本机地址）。只在搜索摘要不够用或用户给了具体网址时调用。",
+      "en": "Fetch a public http/https webpage and extract readable plain text. Use only when search snippets are insufficient or the user gave a specific URL."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "Public http:// or https:// URL to fetch."
+        },
+        "max_chars": {
+          "type": "integer",
+          "description": "Max characters of extracted text (default 4000, max 8000)."
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "memory_remember": {
+    "description": {
+      "zh": "Save one durable fact the user explicitly asked you to remember. Use a stable subject and attribute for the key.",
+      "en": "Save one durable fact the user explicitly asked you to remember. Use a stable subject and attribute for the key."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "fact",
+            "preference",
+            "project"
+          ]
+        }
+      },
+      "required": [
+        "key",
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "memory_recall": {
+    "description": {
+      "zh": "Find relevant long-term memories. Results include the exact key.",
+      "en": "Find relevant long-term memories. Results include the exact key."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "memory_correct": {
+    "description": {
+      "zh": "Correct the text of a memory, using the exact key from recall.",
+      "en": "Correct the text of a memory, using the exact key from recall."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "memory_forget": {
+    "description": {
+      "zh": "Forget one memory the user asked to remove, using its exact key from recall.",
+      "en": "Forget one memory the user asked to remove, using its exact key from recall."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "codex_submit": {
+    "description": {
+      "en": "Queue an independent Docker Codex task and return immediately. Optional project is a configured snapshot source.",
+      "zh": "提交独立 Docker 后台 Codex 任务并立即返回任务号。新任务省略 project，使用已有项目时填写授权的项目名称。"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "description": "Self-contained task and deliverables"
+        },
+        "project": {
+          "type": "string",
+          "description": "Optional authorized project name"
+        }
+      },
+      "required": [
+        "prompt"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "codex_status": {
+    "description": {
+      "en": "List this device’s Codex jobs or read one result.",
+      "zh": "列出本设备的后台 Codex 任务，或读取指定任务的结果。"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "description": "Full job ID from list"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  "list_skills": {
+    "description": {
+      "zh": "列出已注册的技能和加载错误",
+      "en": "List skills and reload errors"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false,
+      "required": []
+    }
+  },
+  "use_skill": {
+    "description": {
+      "zh": "读取本轮生效的完整技能步骤",
+      "en": "Read a registered procedure from the current turn"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Skill slug, e.g. nearby-coffee"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    }
+  },
+  "create_skill": {
+    "description": {
+      "zh": "创建用户要求保存的流程",
+      "en": "Create an explicitly requested personal procedure"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Skill slug, e.g. nearby-coffee"
+        },
+        "description": {
+          "type": "string",
+          "description": "When to use this skill, in the user’s language"
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Reusable Markdown steps"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "description",
+        "instructions"
+      ]
+    }
+  },
+  "update_skill": {
+    "description": {
+      "zh": "修改用户要求保存的流程",
+      "en": "Update an explicitly requested personal procedure"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Skill slug, e.g. nearby-coffee"
+        },
+        "description": {
+          "type": "string",
+          "description": "When to use this skill, in the user’s language"
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Reusable Markdown steps"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "description",
+        "instructions"
+      ]
+    }
+  },
+  "delete_skill": {
+    "description": {
+      "zh": "删除用户指定的技能",
+      "en": "Delete the explicitly requested skill"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Skill slug, e.g. nearby-coffee"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name"
+      ]
+    }
+  },
+  "places_nearby": {
+    "description": {
+      "zh": "按指定地标或本轮已获取的当前位置查附近咖啡馆或餐厅",
+      "en": "Find nearby cafes or restaurants around a named area or a position already obtained this turn"
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string",
+          "enum": [
+            "cafe",
+            "restaurant"
+          ]
+        },
+        "area": {
+          "type": "string",
+          "description": "Neighborhood or landmark supplied by the user."
+        },
+        "use_current_location": {
+          "type": "boolean",
+          "description": "Use the position already obtained by get_location in this turn. Omit area when true."
+        },
+        "radius_m": {
+          "type": "integer"
+        },
+        "count": {
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "category"
+      ]
+    }
+  },
+  "navigation_start": {
+    "description": {
+      "zh": "开始步行或骑行导航。指定地名或最近地点列表中的序号。",
+      "en": "Start walking or cycling navigation to a place name or an item in the recent places list."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "destination": {
+          "type": "string",
+          "description": "A place name or address mentioned by the user. Omit when using choice."
+        },
+        "choice": {
+          "type": "integer",
+          "description": "One-based choice from the latest places or navigation selection list."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "walk",
+            "bicycle"
+          ],
+          "description": "Defaults to walking when omitted."
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "navigation_stop": {
+    "description": {
+      "zh": "用户要求时停止眼镜上的导航。",
+      "en": "Stop the device navigation when the user asks."
+    },
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    }
+  }
+}

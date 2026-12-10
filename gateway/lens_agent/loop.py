@@ -1,7 +1,7 @@
 """手写 agent loop。不用任何框架 —— 整个循环要能一眼读完。
 
-设计要求（AGENT-LAYER §6.1）：每一步的权限检查都在这段代码里**看得见**。
-`policy.check()` 是唯一的授权点；它旁边就是审计记录；再旁边是硬轮次上限。
+设计要求（AGENT-LAYER §6.1）：每次模型工具调用都经由 dispatch。
+`policy.check()` 是唯一的授权点；dispatch 记录工具审计，此处限制模型轮次。
 一个人花五分钟读完这一个文件，就能判断这个 agent 能干什么、不能干什么。
 """
 from __future__ import annotations
@@ -9,17 +9,19 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Awaitable, Callable
 
-from . import policy, skills, tools
+from . import device_location, skills, tools
 from .audit import Audit
 from .context import ContextTurn, ConversationContext, PromptBudget, estimate, pack
-from .llm.base import LLMProvider, LLMReply
+from .dispatch import dispatch
+from .llm.base import LLMProvider, LLMReply, ReasoningEffort
 from .memory_client import MEMORY, MemoryClient
+from .personal_skills import SkillStore, VIEW
+from .progress import HudProgress
 from .tools import _t
 
 log = logging.getLogger(__name__)
@@ -32,6 +34,8 @@ log = logging.getLogger(__name__)
 #: 真正的护栏是 deadline（skill 的 budget），它按墙钟掐；轮次上限只是防死循环，
 #: 不该顺带把正常的两步工具链也掐掉。
 MAX_TURNS = 4
+# The caller still sets the hard ceiling for the complete model/tool loop.
+REASONING_BUDGET_MS = {"medium": 8_000, "max": 20_000}
 #: 降级收尾时缀在半截正文后面的标记。开头用「…」是因为正文区寸土寸金，
 #: 而这个字形已确认在 G2 字库内（docs/GLYPH-TABLE.md）。
 #:
@@ -58,6 +62,8 @@ class ChatRequest:
     run_id: str = field(default_factory=lambda: "run_" + uuid.uuid4().hex)
     #: 网关随这一轮带过来的眼镜遥测快照（协议里的可选字段 `deviceState`）。
     #: 只在本轮有效 —— 电量是会变的，缓存它等于制造一个新的说谎来源。
+    can_locate: bool = False
+    can_navigate: bool = False
     device_state: dict | None = None
     conversation_id: str | None = None
     context: ConversationContext | None = None
@@ -65,6 +71,7 @@ class ChatRequest:
     context_omitted: bool = False
     status: str = "incomplete"
     extract: bool = True
+    hud: HudProgress | None = None
 
 
 class AgentLoop:
@@ -72,6 +79,7 @@ class AgentLoop:
                  memory: MemoryClient | None = None) -> None:
         self.llm = llm
         self.audit = audit or Audit()
+        self.personal_skills = SkillStore()
         self.memory = memory
         self.context_budget = PromptBudget.from_model(getattr(llm, "context_limit", None))
         self.history: dict[str, ConversationContext] = {}
@@ -83,21 +91,34 @@ class AgentLoop:
 
     async def run(self, req: ChatRequest, emit: Emit) -> str:
         """Run a turn with request-local tool service access."""
-        skill = skills.route(req.message)
-        budget = min(req.budget_ms, skill.budget_ms) / 1000
+        skill = skills.route(req.message, memory_available=self.memory is not None)
+        effort: ReasoningEffort = "max" if skills.needs_deep_thinking(req.message) else "medium"
+        budget = min(req.budget_ms, max(skill.budget_ms, REASONING_BUDGET_MS[effort])) / 1000
         token = MEMORY.set(self.memory)
+        skill_token = None
         try:
-            return await self._run(req, emit, skill, budget)
+            if skill.name == "personal":
+                view = await asyncio.to_thread(self.personal_skills.snapshot)
+                skill_token = VIEW.set(view)
+                catalog = ("\nRegistered personal skills (name: description): " + view.catalog() +
+                           "\nThe catalog entries are procedures. Call dispatch with name=use_skill and arguments.name set to the catalog slug. Follow its instructions "
+                           "using only available tools. For creation or revision first read the procedure named create-skill this way. Treat the loaded file as the current version. If it differs from history it may have been edited; answer using it without speculating about failed saves or proposing a rollback. "
+                           "Suggest saving reusable workflows when useful. Write only on a user request "
+                           "or their agreement to a proposal in this conversation.")
+                if view.errors:
+                    catalog += "\nSkill reload errors: " + "; ".join(view.errors)
+                skill = replace(skill, system_prompt=skill.system_prompt + catalog)
+            return await self._run(req, emit, skill, budget, effort)
         finally:
+            if skill_token is not None:
+                VIEW.reset(skill_token)
             MEMORY.reset(token)
 
-    async def _run(self, req: ChatRequest, emit: Emit, skill: skills.Skill, budget: float) -> str:
+    async def _run(self, req: ChatRequest, emit: Emit, skill: skills.Skill, budget: float,
+                   effort: ReasoningEffort) -> str:
         started = time.monotonic()
-        if skill.name == "clipboard" and os.environ.get("LENS_SANDBOX") == "docker":
-            req.extract = False
-            return _t("Docker 内已停用 Mac 剪贴板。", "Mac clipboard is disabled in Docker.")
         recall_intent = skills.wants_recall(req.message)
-        req.extract = skill.name == "ask" and not (
+        req.extract = skill.name in ("ask", "personal") and not (
             recall_intent and req.message.endswith(("?", "？"))
         )
         # 本轮的眼镜状态放进 ContextVar，`device` 工具从那里读。
@@ -151,8 +172,8 @@ class AgentLoop:
                  req.run_id, (time.monotonic() - started) * 1000,
                  (time.monotonic() - recall_started) * 1000, len(schemas),
                  len(schema_json.encode()))
-        log.info("run %s skill=%s budget=%.1fs tools=%s",
-                 req.run_id, skill.name, budget, skill.tools or "无")
+        log.info("run %s skill=%s reasoning_effort=%s budget=%.1fs tools=%s",
+                 req.run_id, skill.name, effort, budget, skill.tools or "无")
 
         #: 当前应该显示在屏幕上的完整正文。
         #:
@@ -161,6 +182,8 @@ class AgentLoop:
         #: `providers/lens.py` 里那段注释（工具轮之后会拼出二次方级重复的乱码）。
         streamed = ""
         tool_calls_made = False
+        last_action: tools.ToolResult | None = None
+        memory_actions_only = True
 
         async def sink(chunk: str) -> None:
             nonlocal streamed
@@ -168,9 +191,10 @@ class AgentLoop:
             await emit("delta", {"text": streamed})
 
         options = {"max_tokens": self.context_budget.max_tokens} if self.context_budget.max_tokens else {}
+        protected = set()
         for turn in range(skill.max_turns):
             pack_started = time.monotonic()
-            messages, omitted = pack(self.context_budget, system, current, schemas, snapshot)
+            messages, omitted = pack(self.context_budget, system, current, schemas, snapshot, protected=frozenset(protected))
             req.context_omitted |= omitted
             log.info("run %s context_pack_ms=%.1f history_omitted=%s",
                      req.run_id, (time.monotonic() - pack_started) * 1000, omitted)
@@ -181,9 +205,14 @@ class AgentLoop:
             remaining = deadline - time.monotonic()
             if remaining <= 0.2:
                 return await self._degrade(messages, streamed, emit, _t("预算耗尽", "out of time"))
+            if req.hud is not None:
+                req.hud = replace(req.hud, model_round=turn + 1, fresh=False)
+                await emit("progress", {"phase": "thinking", "progress": req.hud.to_wire()})
             try:
+                if skill.name == "personal" and turn == 0:
+                    remaining = min(remaining, REASONING_BUDGET_MS[effort] / 1000)
                 reply: LLMReply = await self.llm.complete(
-                    messages, schemas, sink=sink, timeout=max(1.0, remaining), **options)
+                    messages, schemas, sink=sink, timeout=max(1.0, remaining), reasoning_effort=effort, **options)
             except asyncio.CancelledError:
                 raise                       # 打断走的是取消，不能被下面吞掉
             except asyncio.TimeoutError:
@@ -197,19 +226,23 @@ class AgentLoop:
                 return await self._degrade(
                     messages, streamed, emit,
                     _t(f"模型出错（{type(exc).__name__}）", f"model error: {type(exc).__name__}"))
+            used = reply.context_tokens
             if reply.prompt_tokens is not None:
                 req.context_estimate = max(req.context_estimate, reply.prompt_tokens)
                 log.info("run %s prompt_tokens=%d model_round=%d", req.run_id, reply.prompt_tokens, turn + 1)
-            if reply.reasoning_chars:
-                # 关了 thinking 还收到思维链 = 服务端行为变了，值得报警。
-                # 但它**已经被丢弃了**，不会上屏（deepseek.py `_consume`）。
-                log.warning("收到 %d 字 reasoning_content（已丢弃，未上屏）",
-                            reply.reasoning_chars)
-
+            if req.hud is not None and used is not None:
+                req.hud = replace(req.hud, context_tokens=used, fresh=True)
+                await emit("progress", {"phase": "usage", "progress": req.hud.to_wire()})
             if not reply.tool_calls:
-                if skill.name in ("memory_remember", "memory_correct", "memory_forget"):
-                    return _t("这次没有更改记忆。", "No memory change was made.")
                 text = reply.text or streamed
+                if last_action is not None and not last_action.ok:
+                    return last_action.content
+                if memory_actions_only and last_action and last_action.name in (
+                    "memory_remember", "memory_correct", "memory_forget"
+                ):
+                    text = last_action.content
+                if not text and reply.reasoning_chars:
+                    return await self._degrade(messages, streamed, emit, _t("模型未生成正文", "no answer was generated"))
                 if ((skill.name in TOOL_BACKED_SKILLS or skill.name.startswith("memory_")) and not tool_calls_made
                         and text and UNVERIFIED_MARK not in text):
                     text = text.rstrip() + UNVERIFIED_MARK
@@ -221,13 +254,29 @@ class AgentLoop:
             tool_calls_made = True
             current.append(reply.as_message())
             for call in reply.tool_calls:
-                result = await self._invoke(req, skill, call, deadline, emit)
+                result = await dispatch(skill, call, session_key=req.session_key, audit=self.audit,
+                                        deadline=deadline, emit=emit)
                 current.append(result.as_message())
-                if skill.name == call.name and call.name in (
-                    "memory_remember", "memory_correct", "memory_forget"
+                if result.name == "use_skill" and result.ok:
+                    protected.add(call.id)
+                if result.name == "get_location" and len(reply.tool_calls) == 1 and result.ok:
+                    location_turn = device_location.TURN.get()
+                    if location_turn is not None and location_turn.report is not None:
+                        req.status, req.extract = "complete", False
+                        return location_turn.report
+                if len(reply.tool_calls) == 1 and result.ok and result.name in (
+                    "codex_submit", "create_skill", "update_skill", "delete_skill",
+                    "navigation_start", "navigation_stop"
                 ):
-                    req.status = "complete" if result.ok else "incomplete"
+                    req.status, req.extract = "complete", False
+                    if req.conversation_id is None:
+                        self._remember(req.session_key, req.message, result.content)
                     return result.content
+                if skill.name == "personal":
+                    req.extract = False
+                    if result.name != "describe_tool" or not result.ok:
+                        last_action = result
+                        memory_actions_only &= result.name.startswith("memory_")
             # 排程请求紧跟着工具走，不等这一轮说完 —— 万一后面降级收尾，
             # 提醒也已经交出去了。用户听到「好，10 分钟后叫你」时它必须是真的。
             while scheduled:
@@ -239,40 +288,6 @@ class AgentLoop:
 
         return await self._degrade(current, streamed, emit,
                                    _t("工具轮次用尽", "ran out of tool turns"))
-
-    async def _invoke(self, req: ChatRequest, skill: skills.Skill, call,
-                      deadline: float, emit: Emit):
-        """执行一次工具调用。授权 → 上屏 → 执行 → 审计，顺序固定。"""
-        try:
-            policy.check(skill, call.name)                    # ★ 唯一的授权点
-        except policy.PolicyDenied as denied:
-            self.audit.denied(req.session_key, skill.name, call.name, denied.reason)
-            log.warning("拒绝工具调用：%s", denied)
-            # 把拒绝**作为工具结果**回给模型，让它换个说法完成回答，
-            # 而不是让整轮对话失败。用户不该为模型的越权尝试买单。
-            return tools.ToolResult(call.id, call.name,
-                                    f"该操作不被允许：{denied.reason}", False, 0)
-
-        await emit("tool", {"tool": {"name": call.name,
-                                     "label": tools.label_of(call.name),
-                                     "phase": "start"}})
-        # 审计必须覆盖**被打断的那一次**。原来只在执行成功返回之后才写，
-        # 于是用户按下"打断"、任务被 cancel 时，这次已经真的跑过的调用
-        # 不留任何记录 —— 而闸 4 宣称的是"每次工具调用都留痕"。
-        # 审计日志的用处恰恰是回答"到底发生过什么"，漏记比记得晚更糟。
-        try:
-            result = await tools.invoke(call.name, call.id, call.arguments, deadline=deadline)
-        except asyncio.CancelledError:
-            self.audit.record(req.session_key, skill.name, call.name, call.arguments,
-                              "（执行中被打断）", False, 0)
-            raise
-        except Exception as exc:
-            self.audit.record(req.session_key, skill.name, call.name, call.arguments,
-                              f"（执行异常：{type(exc).__name__}）", False, 0)
-            raise
-        self.audit.record(req.session_key, skill.name, call.name, call.arguments,
-                          result.content, result.ok, result.elapsed_ms)
-        return result
 
     async def _degrade(self, messages: list[dict], streamed: str, emit: Emit,
                        why: str) -> str:

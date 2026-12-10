@@ -25,6 +25,9 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
+from . import device_location, navigation_intent
+from .storage import secret
+
 
 class Capability(str, Enum):
     READ = "read"      # 无副作用
@@ -89,6 +92,17 @@ def _t(zh: str, en: str) -> str:
     return en if LOCALE == "en" else zh
 
 
+_SCHEMA_REGISTRY = json.loads(pathlib.Path(__file__).with_name("tool_registry.json").read_text(encoding="utf-8"))
+
+
+def registered_tool(*, name: str, capability: Capability, budget_ms: int,
+                    handler: Callable[[dict], Awaitable[str]], label: str,
+                    resources: tuple[str, ...] = ()) -> Tool:
+    spec = _SCHEMA_REGISTRY[name]
+    description = spec["description"]["en" if LOCALE == "en" else "zh"]
+    return Tool(name, description, capability, budget_ms, spec["parameters"], handler, label, resources)
+
+
 WEEKDAYS = "一二三四五六日"
 
 
@@ -100,14 +114,10 @@ async def _now(_args: dict) -> str:
             f"{t.hour:02d}:{t.minute:02d}")
 
 
-NOW = Tool(
+NOW = registered_tool(
     name="now",
-    description=_t("获取当前的本地日期、星期与时间。问到「今天几号」「现在几点」「星期几」时用它。",
-                   "Current local date, weekday and time. Use it for any question "
-                   "about what day or what time it is."),
     capability=Capability.READ,
     budget_ms=50,
-    parameters={"type": "object", "properties": {}},
     handler=_now,
     label=_t("查时间", "Time"),
 )
@@ -164,19 +174,66 @@ async def _device(_args: dict) -> str:
               f"Glasses: {', '.join(bits)} ({freshness}).")
 
 
-DEVICE = Tool(
+DEVICE = registered_tool(
     name="device",
-    description=_t("读眼镜自己的状态：电量、是否在充电、是否戴着。"
-                   "问到「我眼镜还有多少电」「充上电了吗」时用它，不要猜。",
-                   "Read the state of the glasses themselves: battery level, whether "
-                   "they are charging, whether they are being worn. Use it whenever "
-                   "the user asks about their glasses; never guess."),
     capability=Capability.READ,
     budget_ms=50,
-    parameters={"type": "object", "properties": {}},
     handler=_device,
     label=_t("眼镜", "Device"),
 )
+
+
+_LOCATION_LABELS = {
+    "locality": ("城市", "City"),
+    "route": ("附近街道", "Nearby street"),
+    "neighborhood": ("街区", "Neighborhood"),
+    "sublocality": ("片区", "Area"),
+}
+_UNVERIFIED_LOCATION = {
+    "city": ("未能核实城市名。", "City could not be verified."),
+    "street": ("未能核实附近街道名。", "Nearby street could not be verified."),
+    "neighborhood": ("未能核实街区或片区名。", "Neighborhood or area could not be verified."),
+}
+
+
+async def _get_location(args: dict) -> str:
+    turn = device_location.TURN.get()
+    if turn is not None and turn.point is None:
+        turn.point = await turn.request()
+    if turn is None or turn.point is None:
+        raise ValueError(_t("读不到设备当前位置，请用户提供城市或地标。",
+                            "Device location is unavailable. Ask the user for a city or landmark."))
+    result = []
+    detail = args.get("detail")
+    if detail in ("city", "both", "street", "neighborhood"):
+        lookup_detail = "city" if detail == "both" else detail
+        key = secret("LENS_GOOGLE_PLACES_KEY")
+        match = await device_location.reverse_place_name(_http(), turn.point, key, LOCALE, lookup_detail) if key else None
+        if match:
+            kind, name = match
+            zh, en = _LOCATION_LABELS[kind]
+            result.append(_t(f"{zh}：{name}", f"{en}: {name}"))
+        else:
+            result.append(_t(*_UNVERIFIED_LOCATION[lookup_detail]))
+    if detail in ("coordinates", "both"):
+        point = turn.point
+        result.append(_t("纬度、经度：", "Latitude, longitude: ") +
+                      f"{point['latitude']:.5f}, {point['longitude']:.5f}")
+    if result and args.get("report_only") is True:
+        turn.report = "\n".join(result)
+    status = _t("已取得本轮设备位置。其他工具可用 use_current_location=true 使用它。",
+                "Device location is ready for this turn. Pass use_current_location=true to supported tools.")
+    return "\n".join([status, *result])
+
+
+GET_LOCATION = registered_tool(
+    name="get_location",
+    capability=Capability.READ,
+    budget_ms=5000,
+    handler=_get_location,
+    label=_t("定位", "Location"),
+)
+
 
 # ---------------------------------------------------------------- 日期差
 
@@ -223,19 +280,10 @@ async def _days_until(args: dict) -> str:
               f"{days} days from today ({today}) to {when}.")
 
 
-DAYS_UNTIL = Tool(
+DAYS_UNTIL = registered_tool(
     name="days_until",
-    description=_t("算今天到某个日期还有多少天。问到「离X还有几天」「还有多久到」时用它，"
-                   "不要自己数月份。只给月日（如 12-25）就按下一次那天算。",
-                   "How many days from today until a date. Use it for any question "
-                   "about how long until something; never count the months yourself. "
-                   "Give just month-day (e.g. 12-25) for the next occurrence."),
     capability=Capability.READ,
     budget_ms=50,
-    parameters={"type": "object", "properties": {
-        "date": {"type": "string",
-                 "description": "'12-25' for the next occurrence, or '2026-12-25'."}},
-        "required": ["date"]},
     handler=_days_until,
     label=_t("日期", "Date"),
 )
@@ -330,28 +378,38 @@ async def close_http() -> None:
 
 
 async def _weather(args: dict) -> str:
-    place = str(args.get("location") or "").strip() or DEFAULT_CITY
+    place = str(args.get("location") or "").strip()
+    use_current = args.get("use_current_location", False)
+    if place and use_current:
+        raise ValueError("Choose a city or the current device location.")
+    if use_current:
+        point = device_location.current_position()
+        where = _t("当前位置", "Current location")
+    else:
+        place = place or DEFAULT_CITY
+        spot = _GEO_CACHE.get(place.casefold())
+        if spot is None:
+            try:
+                async with _http().get(_GEOCODE_URL, params={
+                        "name": place, "count": 1, "language": "en", "format": "json"}) as r:
+                    hits = (await r.json()).get("results") or []
+            except (asyncio.TimeoutError, OSError):
+                # 慢的是查地名那一步。别把整轮拖垮 —— 告诉模型这一次查不到，
+                # 让它说"没查到"，而不是让它拿着一个空结果自己编一个天气出来。
+                return (f"Could not look up {place!r} in time. Tell the user the lookup "
+                        f"failed; do not guess the weather.")
+            if not hits:
+                # 让模型看到"没找到"而不是一个空结果 —— 否则它会自己编一个天气出来。
+                return f"No place named {place!r} was found. Ask the user to name a city."
+            spot = hits[0]
+            _GEO_CACHE[place.casefold()] = spot
+
+        point = {"latitude": spot["latitude"], "longitude": spot["longitude"]}
+        where = ", ".join(x for x in (spot.get("name"), spot.get("country")) if x)
+
     http = _http()
-
-    spot = _GEO_CACHE.get(place.casefold())
-    if spot is None:
-        try:
-            async with http.get(_GEOCODE_URL, params={
-                    "name": place, "count": 1, "language": "en", "format": "json"}) as r:
-                hits = (await r.json()).get("results") or []
-        except (asyncio.TimeoutError, OSError):
-            # 慢的是查地名那一步。别把整轮拖垮 —— 告诉模型这一次查不到，
-            # 让它说"没查到"，而不是让它拿着一个空结果自己编一个天气出来。
-            return (f"Could not look up {place!r} in time. Tell the user the lookup "
-                    f"failed; do not guess the weather.")
-        if not hits:
-            # 让模型看到"没找到"而不是一个空结果 —— 否则它会自己编一个天气出来。
-            return f"No place named {place!r} was found. Ask the user to name a city."
-        spot = hits[0]
-        _GEO_CACHE[place.casefold()] = spot
-
     async with http.get(_FORECAST_URL, params={
-            "latitude": spot["latitude"], "longitude": spot["longitude"],
+            **point,
             "current": "temperature_2m,apparent_temperature,weather_code,wind_speed_10m",
             "daily": "temperature_2m_max,temperature_2m_min,precipitation_probability_max",
             "timezone": "auto", "forecast_days": 1}) as r:
@@ -362,7 +420,6 @@ async def _weather(args: dict) -> str:
     def first(key: str) -> Any:
         return (day.get(key) or [None])[0]
 
-    where = ", ".join(x for x in (spot.get("name"), spot.get("country")) if x)
     return (
         f"{where}. Now {_c(cur.get('temperature_2m'))}, "
         f"feels like {_c(cur.get('apparent_temperature'))}, "
@@ -372,22 +429,14 @@ async def _weather(args: dict) -> str:
         f"{first('precipitation_probability_max')}% chance of precipitation.")
 
 
-WEATHER = Tool(
+WEATHER = registered_tool(
     name="weather",
-    description=_t("查一个地方的实时天气与当天温度区间。问到天气、气温、下雨、"
-                   "穿什么时用它。不传 location 就用用户的常驻城市。",
-                   "Current conditions and today's range for a place. Use it for any "
-                   "question about weather, temperature, rain, or what to wear. "
-                   "Omit `location` to use the user's home city."),
     capability=Capability.READ,
     # 准入标准是"两秒内能返"（AGENT-LAYER §9.1），这个工具也不例外。实测：
     # 冷启动 1041ms（含 TLS 握手），之后 ~220ms。下面 `_http()` 的 total=1.8s
     # **必须小于这个预算** —— 否则 budget 先触发，工具自己那句友好的失败提示
     # 永远没机会返回，模型看到的只会是"超时"两个字。
     budget_ms=2000,
-    parameters={"type": "object", "properties": {
-        "location": {"type": "string",
-                     "description": "City name, e.g. 'Tokyo'. Omit for the home city."}}},
     handler=_weather,
     label=_t("天气", "Weather"),
 )
@@ -460,23 +509,10 @@ async def _calc(args: dict) -> str:
     return f"{expr} = {shown}"
 
 
-CALC = Tool(
+CALC = registered_tool(
     name="calc",
-    description=_t(
-        "精确计算一个算术表达式。**任何算术都必须用它**，包括小费、折扣、分账、"
-        "单位换算（自己写成表达式，例如华氏转摄氏写 (350-32)*5/9）、天数差。"
-        "支持 + - * / // % ** 括号，以及 round/abs/min/max/sqrt/floor/ceil。",
-        "Evaluate an arithmetic expression exactly. **Use it for every "
-        "calculation**: tips, discounts, splitting a bill, unit conversion "
-        "(write it as an expression yourself, e.g. Fahrenheit to Celsius is "
-        "(350-32)*5/9), day counts. Supports + - * / // % ** parentheses and "
-        "round/abs/min/max/sqrt/floor/ceil."),
     capability=Capability.READ,
     budget_ms=50,
-    parameters={"type": "object", "properties": {
-        "expression": {"type": "string",
-                       "description": "e.g. '64 * 0.18' or 'round((350-32)*5/9)'"}},
-        "required": ["expression"]},
     handler=_calc,
     label=_t("算", "Math"),
 )
@@ -531,19 +567,10 @@ async def _currency(args: dict) -> str:
             f"(European Central Bank reference rate, {data.get('date')}).")
 
 
-CURRENCY = Tool(
+CURRENCY = registered_tool(
     name="currency",
-    description=_t("按欧洲央行参考汇率换算货币。问到汇率、换钱、某个价格折成别的货币时用它。",
-                   "Convert money between currencies at the European Central Bank "
-                   "reference rate. Use it for any question about exchange rates or "
-                   "what a price is in another currency."),
     capability=Capability.READ,
     budget_ms=2000,
-    parameters={"type": "object", "properties": {
-        "from_currency": {"type": "string", "description": "ISO code, e.g. 'USD'"},
-        "to_currency": {"type": "string", "description": "ISO code, e.g. 'EUR'"},
-        "amount": {"type": "number", "description": "How much to convert. Default 1."}},
-        "required": ["from_currency", "to_currency"]},
     handler=_currency,
     label=_t("汇率", "Rate"),
 )
@@ -735,55 +762,27 @@ async def _remind_cancel(args: dict) -> str:
     return _t(f"已取消提醒：{gone['text']}", f"Cancelled the reminder: {gone['text']}")
 
 
-REMIND_SET = Tool(
+REMIND_SET = registered_tool(
     name="remind_set",
-    description=_t("提醒用户一件事：要么「若干分钟之后」（minutes），要么「几点钟」（at）。"
-                   "「10 分钟后叫我」用 minutes=10；「明早九点提醒我看牙医」用 at=\"09:00\"。"
-                   "**必须真的调用**，不能只是嘴上答应。分钟数可以是小数（0.5 就是 30 秒）。"
-                   "只支持 24 小时以内。",
-                   "Remind the user of something, either after a number of minutes "
-                   "(minutes) or at a clock time (at). 'in 10 minutes' is minutes=10; "
-                   "'tomorrow at 9, call the dentist' is at=\"09:00\". "
-                   "**You must actually call it** -- never just promise. Minutes may be "
-                   "fractional (0.5 = 30 seconds). Within 24 hours only."),
     capability=Capability.WRITE,
     budget_ms=200,
-    parameters={"type": "object", "properties": {
-        "minutes": {"type": "number",
-                    "description": "How many minutes from now. Fractions are fine: "
-                                   "0.5 is 30 seconds, 90 is an hour and a half."},
-        "at": {"type": "string",
-               "description": "A clock time in 24-hour HH:MM, e.g. '09:00' or '21:30'. "
-                              "Use this instead of minutes when the user names a time "
-                              "of day. Do not compute the delay yourself."},
-        "day": {"type": "string", "enum": ["today", "tomorrow"],
-                "description": "Only with at. Omit it and the next occurrence of that "
-                               "clock time is used, which is what people usually mean."},
-        "text": {"type": "string", "description": "What to say when it fires, short."}},
-        "required": ["text"]},
     handler=_remind_set,
     label=_t("提醒", "Remind"),
     resources=(str(REMINDERS_PATH),),
 )
 
-REMIND_LIST = Tool(
+REMIND_LIST = registered_tool(
     name="remind_list",
-    description=_t("列出还没响的提醒。", "List the reminders that have not fired yet."),
     capability=Capability.READ,
     budget_ms=100,
-    parameters={"type": "object", "properties": {}},
     handler=_remind_list,
     label=_t("提醒", "Remind"),
 )
 
-REMIND_CANCEL = Tool(
+REMIND_CANCEL = registered_tool(
     name="remind_cancel",
-    description=_t("取消一条还没响的提醒。", "Cancel a reminder that has not fired yet."),
     capability=Capability.WRITE,
     budget_ms=200,
-    parameters={"type": "object", "properties": {
-        "text": {"type": "string",
-                 "description": "Part of the reminder text. Omit if there is only one."}}},
     handler=_remind_cancel,
     label=_t("提醒", "Remind"),
     resources=(str(REMINDERS_PATH),),
@@ -918,65 +917,118 @@ async def _list_remove(args: dict) -> str:
               f"Removed {hit!r} from the {name} list. {left} items left.")
 
 
-LIST_SHOW = Tool(
+LIST_SHOW = registered_tool(
     name="list_show",
-    description=_t("读出用户的清单（购物清单、待办等）。问到「清单上有什么」「我要买什么」时用它。",
-                   "Read back one of the user's lists (shopping, to-do, ...). Use it "
-                   "when they ask what is on a list."),
     capability=Capability.READ,
     budget_ms=100,
-    parameters={"type": "object", "properties": {
-        "list": {"type": "string",
-                 "description": "Which list, e.g. 'shopping'. Omit to show them all."}}},
     handler=_list_show,
     label=_t("清单", "List"),
 )
 
-LIST_ADD = Tool(
+LIST_ADD = registered_tool(
     name="list_add",
-    description=_t("往清单里加一条。用户说「记一下」「加到购物清单」「提醒我买…」时用它。"
-                   "**必须真的调用它**，不能只是嘴上说记住了。",
-                   "Add one item to a list. Use it when the user says to remember "
-                   "something, or to add it to a shopping or to-do list. **You must "
-                   "actually call it** -- never just say you saved it."),
     capability=Capability.WRITE,
     budget_ms=200,
-    parameters={"type": "object", "properties": {
-        "item": {"type": "string", "description": "The item text, short."},
-        "list": {"type": "string",
-                 "description": "Which list, e.g. 'shopping'. Omit for the default."}},
-        "required": ["item"]},
     handler=_list_add,
     label=_t("记下", "Save"),
     resources=(str(LISTS_PATH),),
 )
 
-LIST_REMOVE = Tool(
+LIST_REMOVE = registered_tool(
     name="list_remove",
-    description=_t("从清单里删掉一条。用户说「买到了」「删掉」「做完了」时用它。",
-                   "Remove one item from a list. Use it when the user says they got "
-                   "it, finished it, or want it deleted."),
     capability=Capability.WRITE,
     budget_ms=200,
-    parameters={"type": "object", "properties": {
-        "item": {"type": "string", "description": "The item text to remove."},
-        "list": {"type": "string", "description": "Which list. Omit for the default."}},
-        "required": ["item"]},
     handler=_list_remove,
     label=_t("删掉", "Remove"),
     resources=(str(LISTS_PATH),),
 )
 
+async def _navigation_action(action: str, args: dict) -> str:
+    request = navigation_intent.REQUEST.get()
+    if request is None:
+        raise ValueError(_t("当前设备无法导航。", "Navigation is unavailable on this device."))
+    result = await request({"action": action, **args})
+    if not result.get("ok"):
+        raise ValueError(str(result.get("message") or _t("无法执行导航操作。", "Navigation is unavailable.")))
+    return result["message"]
+
+
+async def _navigation_start(args: dict) -> str:
+    return await _navigation_action("start", args)
+
+
+async def _navigation_stop(args: dict) -> str:
+    return await _navigation_action("stop", args)
+
+
+NAVIGATION_START = registered_tool(
+    name="navigation_start", capability=Capability.WRITE, budget_ms=5000,
+    handler=_navigation_start, label=_t("导航", "Navigate"), resources=("lens://device/navigation",),
+)
+NAVIGATION_STOP = registered_tool(
+    name="navigation_stop", capability=Capability.WRITE, budget_ms=3000,
+    handler=_navigation_stop, label=_t("停止导航", "Stop nav"), resources=("lens://device/navigation",),
+)
+
+
+from .skill_tools import SKILL_TOOLS
+from .places_tool import PLACES_NEARBY
+from .job_tools import JOB_TOOLS
 from .mac_tools import MAC_TOOLS
 from .memory_tools import MEMORY_TOOLS
 from .swe_tools import SWE_TOOLS
 from .web_tools import WEB_TOOLS, close_http as _close_web_http
 
 REGISTRY: dict[str, Tool] = {t.name: t for t in (
-    NOW, DAYS_UNTIL, DEVICE, WEATHER, CALC, CURRENCY,
+    NOW, DAYS_UNTIL, DEVICE, GET_LOCATION, WEATHER, CALC, CURRENCY,
     LIST_SHOW, LIST_ADD, LIST_REMOVE,
     REMIND_SET, REMIND_LIST, REMIND_CANCEL,
-    *SWE_TOOLS, *MAC_TOOLS, *WEB_TOOLS, *MEMORY_TOOLS)}
+    *SWE_TOOLS, *MAC_TOOLS, *WEB_TOOLS, *MEMORY_TOOLS, *JOB_TOOLS, *SKILL_TOOLS, PLACES_NEARBY, NAVIGATION_START, NAVIGATION_STOP)}
+
+
+if REGISTRY.keys() != _SCHEMA_REGISTRY.keys():
+    raise RuntimeError("Tool schema registry and registered handlers differ")
+
+
+def dispatch_schema(names: tuple[str, ...]) -> dict:
+    signatures = []
+    for name in names:
+        schema = REGISTRY[name].parameters
+        required = schema.get("required", [])
+        fields = [key if key in required else key + "?" for key in schema["properties"]]
+        signatures.append(f"{name}({','.join(fields)})")
+    return {
+        "type": "function",
+        "function": {
+            "name": "dispatch",
+            "description": "Call a registered tool. Available signatures (? = optional): " + "; ".join(signatures),
+            "parameters": {
+                "type": "object", "additionalProperties": False, "required": ["name"],
+                "properties": {
+                    "name": {"type": "string", "description": "Exact tool name from the catalog."},
+                    "arguments": {"type": "object", "description": "Named parameters for that tool."},
+                    "describe": {"type": "boolean", "description": "True to get its full schema without executing."},
+                },
+            },
+        },
+    }
+
+
+def validate_arguments(tool: Tool, args: dict) -> None:
+    schema = tool.parameters
+    properties = schema["properties"]
+    for key in schema.get("required", []):
+        if key not in args:
+            raise ValueError(f"Missing required argument: {key}")
+    types = {"string": (str,), "number": (int, float), "integer": (int,), "boolean": (bool,)}
+    for key, value in args.items():
+        if key not in properties:
+            raise ValueError(f"Unknown argument: {key}")
+        field = properties[key]
+        if type(value) not in types[field["type"]]:
+            raise ValueError(f"{key} must be {field['type']}")
+        if "enum" in field and value not in field["enum"]:
+            raise ValueError(f"Invalid value for {key}: expected one of {field['enum']}")
 
 
 class ToolError(RuntimeError):

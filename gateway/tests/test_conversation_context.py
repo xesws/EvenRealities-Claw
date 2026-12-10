@@ -55,7 +55,7 @@ async def test_existing_conversation_keeps_eight_turns_and_both_ends(tmp_path, m
                 await turn(ws, f"第 {number} 轮继续聊建筑设计。")
             assert len(model.calls) == 7
             messages, tools = model.calls[-1]
-            assert not tools and len(messages) == 16
+            assert [s["function"]["name"] for s in tools] == ["dispatch"] and len(messages) == 16
             assert messages[1]["content"] == original
             assert (await rpc(ws, "session.show", id="old"))["turns"][0]["question"] == original
 

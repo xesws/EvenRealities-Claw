@@ -1,20 +1,28 @@
 import { defineConfig, type Plugin } from 'vite';
 import { fileURLToPath } from 'node:url';
-import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 
 const root = dirname(fileURLToPath(import.meta.url));
 
 /** 构建结束后把 Even Hub 清单 app.json 拷进 dist/，方便整目录托管 + QR sideload。 */
 function copyAppManifest(): Plugin {
+  let outDir = resolve(root, 'dist');
   return {
+    configResolved(config) { outDir = resolve(config.root, config.build.outDir); },
     name: 'copy-app-manifest',
     closeBundle() {
       const src = resolve(root, 'app.json');
-      const outDir = resolve(root, 'dist');
       if (existsSync(src)) {
         mkdirSync(outDir, { recursive: true });
-        copyFileSync(src, resolve(outDir, 'app.json'));
+        const manifest = JSON.parse(readFileSync(src, 'utf8'));
+        const gateway = process.env.LENS_PLUGIN_GATEWAY_ORIGIN;
+        if (gateway) {
+          const origin = new URL(gateway);
+          if (!['https:', 'http:'].includes(origin.protocol)) throw new Error('Expected HTTP(S) gateway origin');
+          manifest.permissions.find((p: { name: string }) => p.name === 'network').whitelist.push(origin.origin);
+        }
+        writeFileSync(resolve(outDir, 'app.json'), JSON.stringify(manifest, null, 2));
       }
     },
   };

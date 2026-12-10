@@ -3,7 +3,7 @@
  * 单一 WebSocket：JSON 文本帧 = 控制/渲染；二进制帧 = PCM（16kHz s16le mono，仅 PTT 期间上行）。
  */
 
-export const PLUGIN_VERSION = '0.1.0';
+export const PLUGIN_VERSION = '0.1.4';
 
 /** 下行渲染帧的三个文本区。三个 key 恒在，空串 = 清空该区。 */
 export interface FrameContainers {
@@ -41,8 +41,11 @@ export interface PairOkMessage {
 export interface HelloOkMessage {
   type: 'hello_ok';
   deviceId: string;
-  exp: number;
+  exp?: number;
   server?: string;
+  sessionControls?: boolean;
+  textInput?: boolean;
+  navigation?: boolean;
   /** 当前帧原样重放，直接渲染即恢复现场 */
   resume?: FrameMessage;
 }
@@ -74,6 +77,39 @@ export interface CmdMessage {
   id: string;
 }
 
+export interface JobActions {
+  list: { items: { id: string; title: string; turn: number; status: string }[]; nextOffset: number | null };
+  open: { result: string; status: string; delivered: number };
+  artifact: { bytes: string; more: boolean };
+}
+export type JobRequest = <K extends keyof JobActions>(action: K, id?: string, offset?: number) => Promise<JobActions[K]>;
+export interface JobResult {
+  type: 'job_result';
+  requestId: string;
+  ok: boolean;
+  data?: JobActions[keyof JobActions];
+}
+
+export type SessionAction = 'list' | 'new' | 'resume' | 'end';
+
+export interface SessionEntry {
+  id: string;
+  title: string;
+  updated: number;
+  archived: number;
+}
+
+export interface SessionPage {
+  active: SessionEntry | null;
+  sessions: SessionEntry[];
+  nextOffset: number | null;
+}
+
+export type SessionResult = { type: 'session_result'; requestId: string } & (
+  | { ok: true; state: SessionPage }
+  | { ok: false; error: string }
+);
+
 /**
  * 一次眼镜遥测采样。**每个字段都可能缺**——SDK 的 `DeviceStatus` 里除 `sn` 外
  * 全是可选字段，缺就是缺，不能填 0 冒充。
@@ -94,11 +130,88 @@ export interface GlassesTelemetry {
   isInCase: boolean | null;
 }
 
+export interface NearbyPlace {
+  id: string;
+  name: string;
+  address: string;
+  location: { latitude: number; longitude: number };
+  distance: number;
+  providers: string[];
+}
+
+export interface NavigationPoint {
+  latitude: number;
+  longitude: number;
+}
+
+export interface NavigationFix extends NavigationPoint {
+  accuracy: number;
+  timestamp: number;
+  heading?: number;
+  speed?: number;
+}
+
+export type NavigationMode = 'walk' | 'bicycle';
+
+export type NavigationRequest =
+  | { action: 'start'; destination: string; mode: NavigationMode }
+  | { action: 'start'; choice: number; mode: NavigationMode }
+  | { action: 'stop' };
+
+export interface NavigationState {
+  type: 'navigation_state';
+  navigationId: string;
+  status: 'locating' | 'routing' | 'active' | 'waiting' | 'rerouting' | 'arrived' | 'stopped' | 'error';
+  label: string;
+  mode: NavigationMode;
+  instruction?: string;
+  maneuver?: string;
+  distance_m?: number;
+  remaining_m?: number;
+  remaining_s?: number;
+  position?: NavigationPoint;
+  turnPosition?: NavigationPoint;
+  routeRevision?: number;
+  stepIndex?: number;
+  path?: NavigationPoint[];
+  warnings?: string[];
+  reason?: string;
+}
+
+export interface NavigationMap {
+  type: 'navigation_map';
+  navigationId: string;
+  routeRevision?: number;
+  map: {
+    tiles: { x: number; y: number; data: string }[];
+    tile_size: number;
+    origin_x: number;
+    origin_y: number;
+    zoom: number;
+    attribution: string;
+  } | null;
+}
+
+export interface NavigationChoices {
+  type: 'navigation_choices';
+  items: {label: string; address: string}[];
+  mode: NavigationMode;
+}
+
 export type ServerMessage =
+  | { type: 'places'; items: NearbyPlace[] }
+  | { type: 'navigation_tracking'; navigationId: string; active: boolean }
+  | NavigationState
+  | NavigationMap
+  | NavigationChoices
+  | { type: 'navigation_notice'; message: string; ok?: boolean }
   | FrameMessage
   | PairOkMessage
   | HelloOkMessage
   | RefreshOkMessage
   | ErrorMessage
   | PongMessage
+  | JobResult
+  | { type: 'job_update'; groups: object | null }
+  | SessionResult
   | CmdMessage;
